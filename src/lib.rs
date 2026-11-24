@@ -7,6 +7,7 @@
 //! Phase 4 adds native Rust BUDEFF energy scoring for L- and D-amino acid structures.
 //! Phase 5 adds Differential Evolution bundle parameter optimisation.
 
+pub mod abcdef;
 pub mod bundle;
 pub mod design;
 pub mod energy;
@@ -19,6 +20,10 @@ pub mod pdb;
 pub mod probe;
 pub mod sidechain;
 
+pub use abcdef::{
+    AbcdefDimerEval, AbcdefLayout, AbcdefMonomerCandidate, AbcdefOligomerEval, AbcdefRoleMode,
+    AbcdefWorkflowConfig, AbcdefWorkflowReport, design_abcdef_hexamers,
+};
 pub use bundle::{Bundle, build_bundle, bundle_target_sequences, supercoil_samples};
 pub use design::{
     DesignCandidate, DesignConfig, DesignConstraints, DesignError, DesignReport, FrameMode,
@@ -26,9 +31,9 @@ pub use design::{
 };
 pub use energy::{
     AtomFfParams, BudeForceField, BundleEnergyReport, ElectrostaticType, EnergyError,
-    EnergyOptions, EnergyScore, PairInteraction, ScoredAtom, ScoredChain, ScoredResidue,
-    ScoredStructure, direct_residue_pair_energy, evaluate_bundle, interaction_energy,
-    internal_energy, pair_energy,
+    EnergyOptions, EnergyScore, PairInteraction, SasaReport, ScoredAtom, ScoredChain,
+    ScoredResidue, ScoredStructure, compute_buried_sasa, direct_residue_pair_energy,
+    evaluate_bundle, interaction_energy, internal_energy, pair_energy,
 };
 pub use geometry::{
     AcetylCap, AmideCap, BuildError, Chain, CurveSample, ResidueAtoms, backbone_dihedrals,

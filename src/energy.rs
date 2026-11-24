@@ -807,6 +807,188 @@ pub fn evaluate_bundle(
     }
 }
 
+/// Shrake-Rupley solvent-accessible surface area (SASA) summary comparing isolated chains vs. bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct SasaReport {
+    /// Total bundle SASA (Å^2) across core heavy atoms.
+    pub sasa_bundle_total: f64,
+    /// Sum of isolated monomer SASAs (Å^2) across all chains.
+    pub sum_chain_sasa_total: f64,
+    /// Per-chain buried total SASA `(sum_chain - bundle) / M` (Å^2).
+    pub buried_total_per_chain: f64,
+    /// Side-chain hydrophobic SASA of the assembled bundle (Å^2).
+    pub sasa_bundle_hydro: f64,
+    /// Sum of isolated monomer side-chain hydrophobic SASAs (Å^2).
+    pub sum_chain_sasa_hydro: f64,
+    /// Per-chain buried side-chain hydrophobic SASA `(sum_chain_hydro - bundle_hydro) / M` (Å^2).
+    pub buried_sc_hydro_per_chain: f64,
+    /// Fraction of isolated side-chain hydrophobic SASA buried upon assembly (`0..=1`).
+    pub buried_sc_hydro_fraction: f64,
+}
+
+fn bondi_vdw_radius(element: &str, atom_name: &str) -> f64 {
+    let elem = element.trim().to_ascii_uppercase();
+    let code = if !elem.is_empty() {
+        elem.as_str()
+    } else {
+        atom_name.trim().get(0..1).unwrap_or("C")
+    };
+    match code {
+        "C" => 1.70,
+        "N" => 1.55,
+        "O" => 1.52,
+        "S" => 1.80,
+        "P" => 1.80,
+        _ => 1.65,
+    }
+}
+
+fn fibonacci_unit_sphere(n_pts: usize) -> Vec<[f64; 3]> {
+    let n = n_pts.max(12);
+    let golden_angle = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+    let mut pts = Vec::with_capacity(n);
+    for k in 0..n {
+        let y = 1.0 - (2.0 * (k as f64) + 1.0) / (n as f64);
+        let r = (1.0 - y * y).max(0.0).sqrt();
+        let theta = golden_angle * (k as f64);
+        pts.push([r * theta.cos(), y, r * theta.sin()]);
+    }
+    pts
+}
+
+struct SasaAtom {
+    x: f64,
+    y: f64,
+    z: f64,
+    r_ext: f64,
+    is_sc_hydro: bool,
+}
+
+fn eval_atom_list_sasa(atoms: &[SasaAtom], unit_sphere: &[[f64; 3]]) -> (f64, f64) {
+    let n = atoms.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let four_pi = 4.0 * std::f64::consts::PI;
+    let inv_pts = 1.0 / (unit_sphere.len() as f64);
+    let mut neighbors: Vec<usize> = Vec::with_capacity(64);
+    let mut total_sasa = 0.0;
+    let mut hydro_sasa = 0.0;
+
+    for (i, ai) in atoms.iter().enumerate() {
+        neighbors.clear();
+        for (j, aj) in atoms.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let sum_r = ai.r_ext + aj.r_ext;
+            let dx = ai.x - aj.x;
+            let dy = ai.y - aj.y;
+            let dz = ai.z - aj.z;
+            if dx * dx + dy * dy + dz * dz < sum_r * sum_r {
+                neighbors.push(j);
+            }
+        }
+        let mut exposed = 0usize;
+        for u in unit_sphere {
+            let px = ai.x + ai.r_ext * u[0];
+            let py = ai.y + ai.r_ext * u[1];
+            let pz = ai.z + ai.r_ext * u[2];
+            let mut occluded = false;
+            for &j in &neighbors {
+                let aj = &atoms[j];
+                let dx = px - aj.x;
+                let dy = py - aj.y;
+                let dz = pz - aj.z;
+                if dx * dx + dy * dy + dz * dz < aj.r_ext * aj.r_ext {
+                    occluded = true;
+                    break;
+                }
+            }
+            if !occluded {
+                exposed += 1;
+            }
+        }
+        let atom_area = four_pi * ai.r_ext * ai.r_ext * (exposed as f64) * inv_pts;
+        total_sasa += atom_area;
+        if ai.is_sc_hydro {
+            hydro_sasa += atom_area;
+        }
+    }
+    (total_sasa, hydro_sasa)
+}
+
+/// Computes Shrake-Rupley buried total and side-chain hydrophobic SASA for an oligomeric bundle.
+///
+/// Hydrophobic side-chain atoms are non-backbone core atoms (`seq_id >= 1`, excluding `N/CA/C/O`
+/// and `ACE`/`NH2`) whose BUDEFF `hydrophobic_potential < 0.0`.
+pub fn compute_buried_sasa(
+    structure: &ScoredStructure,
+    ff: &BudeForceField,
+    probe_radius: f64,
+    n_sphere_pts: usize,
+) -> SasaReport {
+    let m_chains = structure.chains.len();
+    if m_chains == 0 {
+        return SasaReport::default();
+    }
+    let unit_sphere = fibonacci_unit_sphere(n_sphere_pts);
+    let mut all_atoms = Vec::new();
+    let mut sum_chain_total = 0.0;
+    let mut sum_chain_hydro = 0.0;
+
+    for chain in &structure.chains {
+        let mut chain_atoms = Vec::new();
+        for res in &chain.residues {
+            if res.seq_id <= 0 || res.res_name == "ACE" || res.res_name == "NH2" {
+                continue;
+            }
+            for atom in &res.atoms {
+                if atom.element.eq_ignore_ascii_case("H") || atom.atom_name.starts_with('H') {
+                    continue;
+                }
+                let r_vdw = bondi_vdw_radius(&atom.element, &atom.atom_name);
+                let is_bb = is_adjacent_backbone_atom(&res.res_name, &atom.atom_name);
+                let is_hydro = !is_bb
+                    && ff
+                        .resolve_atom_params(&res.res_name, &atom.atom_name)
+                        .is_some_and(|p| p.hydrophobic_potential < 0.0);
+                let sasa_atom = SasaAtom {
+                    x: atom.pos.x,
+                    y: atom.pos.y,
+                    z: atom.pos.z,
+                    r_ext: r_vdw + probe_radius,
+                    is_sc_hydro: is_hydro,
+                };
+                chain_atoms.push(sasa_atom);
+            }
+        }
+        let (ct, ch) = eval_atom_list_sasa(&chain_atoms, &unit_sphere);
+        sum_chain_total += ct;
+        sum_chain_hydro += ch;
+        all_atoms.extend(chain_atoms);
+    }
+
+    let (bundle_total, bundle_hydro) = eval_atom_list_sasa(&all_atoms, &unit_sphere);
+    let buried_total = (sum_chain_total - bundle_total).max(0.0);
+    let buried_hydro = (sum_chain_hydro - bundle_hydro).max(0.0);
+    let frac = if sum_chain_hydro > 1e-9 {
+        (buried_hydro / sum_chain_hydro).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    SasaReport {
+        sasa_bundle_total: bundle_total,
+        sum_chain_sasa_total: sum_chain_total,
+        buried_total_per_chain: buried_total / (m_chains as f64),
+        sasa_bundle_hydro: bundle_hydro,
+        sum_chain_sasa_hydro: sum_chain_hydro,
+        buried_sc_hydro_per_chain: buried_hydro / (m_chains as f64),
+        buried_sc_hydro_fraction: frac,
+    }
+}
+
 /// Errors produced during BUDEFF force-field loading or structure parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnergyError {
@@ -972,6 +1154,46 @@ mod tests {
             "mirror internal energy mismatch: right={} vs left={}",
             e_r.total,
             e_l.total
+        );
+    }
+
+    #[test]
+    fn buried_hydrophobic_sasa_increases_with_dimer_contact() {
+        let ff = BudeForceField::bude_2016v1().unwrap();
+        let seq = crate::input::Sequence::parse("LlLlLlLlLlLl").unwrap();
+        let params = crate::input::HelixParams::beta_6_3();
+        let build_dimer = |r: f64| {
+            let spec = crate::input::BundleSpec {
+                symmetry: crate::input::Symmetry::Cn(2),
+                keep_gly: true,
+                pack: false,
+                helices: vec![crate::input::HelixPlacementParams {
+                    sequence: seq.to_daspr_string(),
+                    bundle_radius: r,
+                    pitch: None,
+                    phi_c_alpha_deg: 0.0,
+                    azimuth_deg: None,
+                    z_offset: 0.0,
+                    orientation: crate::input::Orientation::Parallel,
+                    twist_mode: crate::input::TwistMode::CoupledDarboux,
+                    minor_params: params.clone(),
+                    chain_id: None,
+                }],
+            };
+            let b = crate::bundle::build_bundle(&spec).unwrap();
+            let pdb = crate::pdb::bundle_to_pdb_string(&b);
+            ScoredStructure::from_pdb_str(&pdb).unwrap()
+        };
+
+        let close = compute_buried_sasa(&build_dimer(5.8), &ff, 1.4, 92);
+        let far = compute_buried_sasa(&build_dimer(22.0), &ff, 1.4, 92);
+        assert!(
+            close.buried_total_per_chain > 80.0 && close.buried_sc_hydro_per_chain > 50.0,
+            "expected substantial close contact burial, got {close:?}"
+        );
+        assert!(
+            far.buried_total_per_chain < 1e-6 && far.buried_sc_hydro_per_chain < 1e-6,
+            "expected zero burial at 44 Å separation, got {far:?}"
         );
     }
 }

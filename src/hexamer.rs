@@ -38,20 +38,20 @@ use crate::optimization::{
 use crate::probe::{AnchorParity, CHEM_GROUP_ORDER, ProbeConfig, probe_pair_interactions};
 use crate::sidechain::{DasprConfig, pack_bundle, resolve_daspr_binary};
 
-const ALIPHATIC_SEAM: [CanonicalResidue; 3] = [
+pub(crate) const ALIPHATIC_SEAM: [CanonicalResidue; 3] = [
     CanonicalResidue::Val,
     CanonicalResidue::Leu,
     CanonicalResidue::Ile,
 ];
 
-const AROMATIC_CORE: [CanonicalResidue; 3] = [
+pub(crate) const AROMATIC_CORE: [CanonicalResidue; 3] = [
     CanonicalResidue::Trp,
     CanonicalResidue::Tyr,
     CanonicalResidue::Phe,
 ];
 
 const NEGATIVE_RES: [CanonicalResidue; 2] = [CanonicalResidue::Asp, CanonicalResidue::Glu];
-const POLAR_NEUTRAL: [CanonicalResidue; 4] = [
+pub(crate) const POLAR_NEUTRAL: [CanonicalResidue; 4] = [
     CanonicalResidue::Gln,
     CanonicalResidue::Asn,
     CanonicalResidue::Ser,
@@ -153,16 +153,8 @@ impl HexSeamLayout {
         })
     }
 
-    fn circular_mean_azimuth_rad(&self, indices: &[usize], params: &HelixParams) -> f64 {
-        let mut cos_sum = 0.0;
-        let mut sin_sum = 0.0;
-        let dtheta = params.handedness.sign() * 2.0 * std::f64::consts::PI / params.residues_per_turn;
-        for &idx in indices {
-            let angle = (idx as f64) * dtheta + params.phase_offset_rad;
-            cos_sum += angle.cos();
-            sin_sum += angle.sin();
-        }
-        sin_sum.atan2(cos_sum)
+    pub(crate) fn circular_mean_azimuth_rad(&self, indices: &[usize], params: &HelixParams) -> f64 {
+        circular_mean_azimuth_rad(indices, params)
     }
 
     /// `phi_c_alpha_deg` pointing Interface A straight along `radial_in` (`0 deg`).
@@ -185,6 +177,18 @@ impl HexSeamLayout {
             .circular_mean_azimuth_rad(&self.interface_b_indices, params)
             .to_degrees()
     }
+}
+
+pub(crate) fn circular_mean_azimuth_rad(indices: &[usize], params: &HelixParams) -> f64 {
+    let mut cos_sum = 0.0;
+    let mut sin_sum = 0.0;
+    let dtheta = params.handedness.sign() * 2.0 * std::f64::consts::PI / params.residues_per_turn;
+    for &idx in indices {
+        let angle = (idx as f64) * dtheta + params.phase_offset_rad;
+        cos_sum += angle.cos();
+        sin_sum += angle.sin();
+    }
+    sin_sum.atan2(cos_sum)
 }
 
 /// Symmetry target and interface constraint mode evaluated in Stage 3.
@@ -713,7 +717,7 @@ fn validate_config(config: &HexamerWorkflowConfig) -> Result<(), OligomerError> 
     Ok(())
 }
 
-fn format_sector_codes(indices: &[usize], res_indices: &[usize]) -> String {
+pub(crate) fn format_sector_codes(indices: &[usize], res_indices: &[usize]) -> String {
     indices
         .iter()
         .map(|&idx| {

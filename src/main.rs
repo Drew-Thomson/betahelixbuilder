@@ -6,16 +6,16 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command as ProcessCommand};
 
 use betahelixbuilder::{
-    AnchorParity, BudeForceField, BundleEnergyReport, BundleSpec, CCap, CanonicalResidue,
-    Chirality, DasprConfig, DesignConfig, DesignConstraints, EdgePattern, EnergyOptions,
-    EnergyScore, FrameMode, Handedness, HelixParams, HelixPlacementParams, HexOligomerTarget,
-    HexamerWorkflowConfig, LumenMode, MonomerSpec, NCap, OligomerState, OligomerWorkflowConfig,
-    OptObjective, OptimizeSpec, Orientation, PairSurrogateModel, ParamValue, ProbeConfig, RankBy,
-    ScoredStructure, SeamComposition, SeamPattern, SeamWidth, Sequence, Symmetry, TwistMode,
-    build_beta_helix, build_bundle, bundle_target_sequences, bundle_to_pdb_string,
-    design_hexamers, design_oligomers, design_sequences, evaluate_bundle, interaction_energy,
-    internal_energy, optimize_bundle, pack_bundle, pack_chain, probe_pair_interactions,
-    to_pdb_string,
+    AbcdefRoleMode, AbcdefWorkflowConfig, AnchorParity, BudeForceField, BundleEnergyReport,
+    BundleSpec, CCap, CanonicalResidue, Chirality, DasprConfig, DesignConfig, DesignConstraints,
+    EdgePattern, EnergyOptions, EnergyScore, FrameMode, Handedness, HelixParams,
+    HelixPlacementParams, HexOligomerTarget, HexamerWorkflowConfig, LumenMode, MonomerSpec, NCap,
+    OligomerState, OligomerWorkflowConfig, OptObjective, OptimizeSpec, Orientation,
+    PairSurrogateModel, ParamValue, ProbeConfig, RankBy, ScoredStructure, SeamComposition,
+    SeamPattern, SeamWidth, Sequence, Symmetry, TwistMode, build_beta_helix, build_bundle,
+    bundle_target_sequences, bundle_to_pdb_string, design_abcdef_hexamers, design_hexamers,
+    design_oligomers, design_sequences, evaluate_bundle, interaction_energy, internal_energy,
+    optimize_bundle, pack_bundle, pack_chain, probe_pair_interactions, to_pdb_string,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -868,8 +868,43 @@ struct DesignOligomersArgs {
     plot: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliHexRegister {
+    /// 6-residue `abcdef` register (`a,d` aliphatic; `b,c` aromatic/polar; `e,f` polar) + `Ser`-masked AB/AA/BB dimers + SASA.
+    Abcdef,
+    /// Two-interface `(A, Lumen, B)` sector layout with aromatic/salt-bridge lumen modes.
+    Lumen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliAbcdefRoleMode {
+    /// Small `(A/S/T)` at `a, d`; one of `(b, c)` aliphatic (`I/L/V`), the other capped aromatics (`W/Y/F`) + polar.
+    SmallAd,
+    /// Legacy aliphatic `(I/L/V)` at `a, d`; mixed aromatics + uncharged polar at `b, c`.
+    AliphaticAd,
+}
+
 #[derive(Debug, Args)]
 struct DesignHexamersArgs {
+    /// Design register workflow (`abcdef` with `Ser`-masked dimers & SASA, or `lumen`).
+    #[arg(long, value_enum, default_value = "abcdef")]
+    register: CliHexRegister,
+
+    /// Register role grammar for `--register abcdef` (`small-ad` default or `aliphatic-ad`).
+    #[arg(long, value_enum, default_value = "small-ad")]
+    role_mode: CliAbcdefRoleMode,
+
+    /// Minimum total aromatic (`W/Y/F`) residues per peptide in `--register abcdef`.
+    #[arg(long, default_value_t = 1)]
+    min_aromatics: usize,
+
+    /// Maximum total aromatic (`W/Y/F`) residues per peptide in `--register abcdef`.
+    #[arg(long, default_value_t = 2)]
+    max_aromatics: usize,
+
+    /// Minimum parallel chain count for high-oligomer targets (`5` = strictly `> tetramer`).
+    #[arg(long, default_value_t = 5)]
+    min_target_chains: usize,
     /// Precomputed `probe-pairs` CSV file to build Stage-1 surrogate without re-running `probe-pairs`.
     #[arg(long)]
     pair_csv: Option<PathBuf>,
@@ -934,9 +969,25 @@ struct DesignHexamersArgs {
     #[arg(long, default_value_t = 8)]
     top_de: usize,
 
-    /// Comma-separated targets (supports `c2_aa,c2_bb,c2,c3,c4,c5,c6,c7,d2,d3`).
-    #[arg(long, default_value = "c2_aa,c2_bb,c2,c3,c4,c5,c6,c7,d2,d3")]
+    /// Comma-separated targets (supports `c2_aa,c2_bb,c2,c3,c4,c5,c6,c7,c8,d2,d3`).
+    #[arg(long, default_value = "c2_aa,c2_bb,c2,c3,c4,c5,c6,c7,c8,d2,d3")]
     states: String,
+
+    /// Minimum buried side-chain hydrophobic SASA (Å^2/chain) preferred in `AB_het` (`abcdef` mode).
+    #[arg(long, default_value_t = 60.0)]
+    min_ab_hydro_sasa: f64,
+
+    /// Weight on buried side-chain hydrophobic SASA (Å^2/chain) during Stage-3A `abcdef` triage.
+    #[arg(long, default_value_t = 0.15)]
+    sasa_weight: f64,
+
+    /// DE population size for Stage-3A `Ser`-masked `AB/AA/BB` dimers (`abcdef` mode).
+    #[arg(long, default_value_t = 12)]
+    dimer_de_pop: usize,
+
+    /// DE generations for Stage-3A `Ser`-masked `AB/AA/BB` dimers (`abcdef` mode).
+    #[arg(long, default_value_t = 8)]
+    dimer_de_gens: usize,
 
     /// DE population size per promoted `(candidate, state)` refinement.
     #[arg(long, default_value_t = 16)]
@@ -1789,29 +1840,6 @@ fn run_design_hexamers(args: DesignHexamersArgs) -> Result<(), Box<dyn std::erro
         states.push(HexOligomerTarget::parse(tok)?);
     }
 
-    let cfg = HexamerWorkflowConfig {
-        length: args.length,
-        n_cap: if args.no_n_cap { NCap::None } else { NCap::Acetyl },
-        c_cap: if args.no_c_cap { CCap::Hydroxyl } else { CCap::Amide },
-        target_params,
-        target_oligomer_n: args.target_n,
-        seam_patterns,
-        lumen_modes,
-        exclude_arg: args.exclude_arg,
-        min_monomer_hand_gap: args.min_hand_gap,
-        sa_restarts_per_class: args.sa_restarts,
-        sa_steps: args.sa_steps,
-        coarse_pool_size: args.coarse_pool,
-        top_de: args.top_de,
-        states,
-        de_pop_size: args.de_pop,
-        de_generations: args.de_gens,
-        tail_drop_tol_per_chain: args.tail_drop_tol,
-        seed: args.seed,
-        threads: args.threads,
-        ..HexamerWorkflowConfig::default()
-    };
-
     let ff = match &args.force_field {
         Some(p) => BudeForceField::from_file(p)?,
         None => BudeForceField::load_default()?,
@@ -1830,38 +1858,127 @@ fn run_design_hexamers(args: DesignHexamersArgs) -> Result<(), Box<dyn std::erro
         None => None,
     };
 
-    let report = design_hexamers(&cfg, surrogate.as_ref(), &ff, &energy_opts, &daspr_cfg)?;
-
     fs::create_dir_all(&args.output_dir)?;
     let mono_csv = args.output_dir.join("monomer_screen.csv");
-    let coarse_csv = args.output_dir.join("coarse_screen.csv");
     let hex_csv = args.output_dir.join("hexamer_screen.csv");
     let pdb_dir = args.output_dir.join("pdbs");
-    fs::write(&mono_csv, report.monomer_csv())?;
-    fs::write(&coarse_csv, report.coarse_csv())?;
-    fs::write(&hex_csv, report.hexamer_csv())?;
     fs::create_dir_all(&pdb_dir)?;
-    for ev in &report.de_evaluations {
-        let pdb_path = pdb_dir.join(format!("cand_{:02}_{}.pdb", ev.candidate_id, ev.state_label));
-        fs::write(pdb_path, &ev.best_pdb)?;
-    }
 
-    print!("{}", report.format_summary());
+    let target_label: String;
+    let dimer_csv_opt: Option<PathBuf>;
+
+    match args.register {
+        CliHexRegister::Abcdef => {
+            let abc_states: Vec<HexOligomerTarget> = states
+                .into_iter()
+                .filter(|s| !s.is_homotypic_control())
+                .collect();
+            let role_mode = match args.role_mode {
+                CliAbcdefRoleMode::SmallAd => AbcdefRoleMode::SmallAdSplitBc,
+                CliAbcdefRoleMode::AliphaticAd => AbcdefRoleMode::AliphaticAdClassic,
+            };
+            let abc_cfg = AbcdefWorkflowConfig {
+                length: args.length,
+                n_cap: if args.no_n_cap { NCap::None } else { NCap::Acetyl },
+                c_cap: if args.no_c_cap { CCap::Hydroxyl } else { CCap::Amide },
+                target_params,
+                role_mode,
+                min_aromatics: args.min_aromatics,
+                max_aromatics: args.max_aromatics,
+                min_target_chains: args.min_target_chains,
+                exclude_arg: args.exclude_arg,
+                monomer_specificity_weight: 0.45,
+                sa_restarts: args.sa_restarts,
+                sa_steps: args.sa_steps,
+                min_monomer_hand_gap: args.min_hand_gap,
+                dimer_pool_size: args.coarse_pool,
+                min_ab_hydro_sasa: args.min_ab_hydro_sasa,
+                sasa_weight: args.sasa_weight,
+                dimer_de_pop: args.dimer_de_pop,
+                dimer_de_gens: args.dimer_de_gens,
+                top_de: args.top_de,
+                states: abc_states,
+                de_pop_size: args.de_pop,
+                de_generations: args.de_gens,
+                tail_drop_tol_per_chain: args.tail_drop_tol,
+                seed: args.seed,
+                threads: args.threads,
+                ..AbcdefWorkflowConfig::default()
+            };
+            let report =
+                design_abcdef_hexamers(&abc_cfg, surrogate.as_ref(), &ff, &energy_opts, &daspr_cfg)?;
+            let dimer_csv = args.output_dir.join("dimer_screen.csv");
+            fs::write(&mono_csv, report.monomer_csv())?;
+            fs::write(&dimer_csv, report.dimer_csv())?;
+            fs::write(&hex_csv, report.hexamer_csv())?;
+            for d in &report.dimer_evaluations {
+                let p = pdb_dir.join(format!("cand_{:02}_{}.pdb", d.candidate_id, d.dimer_kind));
+                fs::write(p, &d.best_pdb)?;
+            }
+            for ev in &report.de_evaluations {
+                let p = pdb_dir.join(format!("cand_{:02}_{}.pdb", ev.candidate_id, ev.state_label));
+                fs::write(p, &ev.best_pdb)?;
+            }
+            print!("{}", report.format_summary());
+            target_label = report.target_state_label;
+            dimer_csv_opt = Some(dimer_csv);
+        }
+        CliHexRegister::Lumen => {
+            let cfg = HexamerWorkflowConfig {
+                length: args.length,
+                n_cap: if args.no_n_cap { NCap::None } else { NCap::Acetyl },
+                c_cap: if args.no_c_cap { CCap::Hydroxyl } else { CCap::Amide },
+                target_params,
+                target_oligomer_n: args.target_n,
+                seam_patterns,
+                lumen_modes,
+                exclude_arg: args.exclude_arg,
+                min_monomer_hand_gap: args.min_hand_gap,
+                sa_restarts_per_class: args.sa_restarts,
+                sa_steps: args.sa_steps,
+                coarse_pool_size: args.coarse_pool,
+                top_de: args.top_de,
+                states,
+                de_pop_size: args.de_pop,
+                de_generations: args.de_gens,
+                tail_drop_tol_per_chain: args.tail_drop_tol,
+                seed: args.seed,
+                threads: args.threads,
+                ..HexamerWorkflowConfig::default()
+            };
+            let report = design_hexamers(&cfg, surrogate.as_ref(), &ff, &energy_opts, &daspr_cfg)?;
+            let coarse_csv = args.output_dir.join("coarse_screen.csv");
+            fs::write(&mono_csv, report.monomer_csv())?;
+            fs::write(&coarse_csv, report.coarse_csv())?;
+            fs::write(&hex_csv, report.hexamer_csv())?;
+            for ev in &report.de_evaluations {
+                let pdb_path =
+                    pdb_dir.join(format!("cand_{:02}_{}.pdb", ev.candidate_id, ev.state_label));
+                fs::write(pdb_path, &ev.best_pdb)?;
+            }
+            print!("{}", report.format_summary());
+            target_label = report.target_state_label;
+            dimer_csv_opt = None;
+        }
+    }
 
     if args.plot {
         let script = find_repo_script("plot_hexamer_landscape.py").ok_or(
             "could not locate scripts/plot_hexamer_landscape.py relative to cwd or CARGO_MANIFEST_DIR",
         )?;
         let plot_path = args.output_dir.join("hexamer_landscape.png");
-        let status = ProcessCommand::new("python3")
-            .arg(&script)
+        let mut cmd = ProcessCommand::new("python3");
+        cmd.arg(&script)
             .arg(&mono_csv)
             .arg(&hex_csv)
             .arg("--target-state")
-            .arg(&report.target_state_label)
+            .arg(&target_label)
             .arg("--output")
-            .arg(&plot_path)
-            .status()?;
+            .arg(&plot_path);
+        if let Some(dim_p) = dimer_csv_opt {
+            cmd.arg("--dimer-csv").arg(dim_p);
+        }
+        let status = cmd.status()?;
         if !status.success() {
             return Err(format!("hexamer landscape script exited with {status}").into());
         }
