@@ -21,7 +21,10 @@ use crate::energy::{
 use crate::input::{
     BundleSpec, HelixParams, HelixPlacementParams, InputError, Orientation, Symmetry, TwistMode,
 };
-use crate::sidechain::{DasprConfig, SidechainError, pack_bundle, resolve_daspr_binary};
+use crate::pdb::scored_structure_to_pdb_string;
+use crate::sidechain::{
+    DasprConfig, SidechainError, pack_bundle_to_structure, resolve_daspr_available,
+};
 
 /// Objective energy term minimised during Differential Evolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -151,6 +154,14 @@ impl Default for OptHelixSpec {
     }
 }
 
+fn default_early_stop_tol() -> f64 {
+    0.05
+}
+
+fn default_ca_clash_cutoff() -> Option<f64> {
+    Some(3.6)
+}
+
 /// Hyperparameters for Differential Evolution (`DE`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -171,6 +182,11 @@ pub struct DeConfig {
     pub threads: Option<usize>,
     /// Record every evaluated individual for funnel analysis.
     pub store_history: bool,
+    /// Optional early-stopping patience (stop if best energy improves by <= `early_stop_tol` for N generations).
+    pub early_stop_patience: Option<usize>,
+    /// Minimum per-generation improvement required to reset the early-stopping patience counter.
+    #[serde(default = "default_early_stop_tol")]
+    pub early_stop_tol: f64,
 }
 
 impl Default for DeConfig {
@@ -184,6 +200,8 @@ impl Default for DeConfig {
             seed: 42,
             threads: None,
             store_history: true,
+            early_stop_patience: None,
+            early_stop_tol: default_early_stop_tol(),
         }
     }
 }
@@ -227,6 +245,9 @@ pub struct OptimizeSpec {
     pub objective: OptObjective,
     pub de: DeConfig,
     pub helices: Vec<OptHelixSpec>,
+    /// Optional pre-packing inter-chain Cα–Cα clash cutoff (Å). Poses below this skip `dASPR`.
+    #[serde(default = "default_ca_clash_cutoff")]
+    pub min_ca_clash_cutoff: Option<f64>,
 }
 
 impl Default for OptimizeSpec {
@@ -237,6 +258,7 @@ impl Default for OptimizeSpec {
             objective: OptObjective::Internal,
             de: DeConfig::default(),
             helices: vec![OptHelixSpec::default()],
+            min_ca_clash_cutoff: default_ca_clash_cutoff(),
         }
     }
 }
@@ -564,7 +586,9 @@ where
     let mut logbook = Vec::with_capacity(config.generations + 1);
     logbook.push(compute_gen_stats(0, config.pop_size, &fitnesses));
 
+    let mut stale_gens = 0usize;
     for generation in 1..=config.generations {
+        let prev_best_energy = best_energy;
         let mut trials = Vec::with_capacity(config.pop_size);
         for i in 0..config.pop_size {
             let sample_pool = neighbour_table
@@ -611,6 +635,20 @@ where
             }
         }
         logbook.push(compute_gen_stats(generation, config.pop_size, &fitnesses));
+        if prev_best_energy.is_finite()
+            && best_energy.is_finite()
+            && (prev_best_energy - best_energy) > config.early_stop_tol
+        {
+            stale_gens = 0;
+        } else {
+            stale_gens += 1;
+        }
+        if let Some(patience) = config.early_stop_patience
+            && patience > 0
+            && stale_gens >= patience
+        {
+            break;
+        }
     }
 
     Ok(DeSolverResult {
@@ -788,40 +826,61 @@ fn energy_bundle_summary_lines(bundle_spec: &BundleSpec) -> Vec<(usize, String)>
         .collect()
 }
 
-fn evaluate_candidate(
+fn evaluate_candidate_with_scorer<F>(
     spec: &OptimizeSpec,
     norm_vec: &[f64],
-    ff: &BudeForceField,
-    energy_opts: &EnergyOptions,
+    scorer: &F,
     daspr_cfg: &DasprConfig,
-) -> Result<(BundleSpec, BundleEnergyReport, String), OptError> {
+    format_pdb: bool,
+) -> Result<(BundleSpec, f64, BundleEnergyReport, String), OptError>
+where
+    F: Fn(&BundleSpec, &ScoredStructure) -> (f64, BundleEnergyReport) + Sync,
+{
     let bundle_spec = spec.decode_bundle_spec(norm_vec)?;
     let bundle = build_bundle(&bundle_spec).map_err(|e| OptError::InvalidSpec(e.to_string()))?;
+    if let Some(cutoff) = spec.min_ca_clash_cutoff
+        && let Some(d_min) = bundle.min_interchain_ca_distance()
+        && d_min < cutoff
+    {
+        let penalty = 1.0e6 + 1.0e3 * (cutoff - d_min);
+        let empty = BundleEnergyReport {
+            internal: crate::energy::EnergyScore {
+                total: penalty,
+                steric: penalty,
+                ..Default::default()
+            },
+            interaction: crate::energy::EnergyScore::default(),
+        };
+        return Ok((bundle_spec, penalty, empty, String::new()));
+    }
     let target_seqs =
         bundle_target_sequences(&bundle_spec).map_err(|e| OptError::InvalidSpec(e.to_string()))?;
-    let packed_pdb = pack_bundle(&bundle, &target_seqs, daspr_cfg)?;
-    let structure =
-        ScoredStructure::from_pdb_str(&packed_pdb).map_err(|e| OptError::InvalidSpec(e.to_string()))?;
-    let report = evaluate_bundle(&structure, ff, energy_opts);
-    Ok((bundle_spec, report, packed_pdb))
+    let structure = pack_bundle_to_structure(&bundle, &target_seqs, daspr_cfg)?;
+    let (obj, report) = scorer(&bundle_spec, &structure);
+    let pdb = if format_pdb {
+        scored_structure_to_pdb_string(&structure)
+    } else {
+        String::new()
+    };
+    Ok((bundle_spec, obj, report, pdb))
 }
 
-/// Runs Differential Evolution bundle optimisation with implicit `dASPR` side-chain packing.
-pub fn optimize_bundle(
+/// Runs Differential Evolution bundle optimisation with a custom energy scorer
+/// and in-memory `dASPR` side-chain packing + pre-packing clash filtering.
+pub fn optimize_bundle_with_scorer<F>(
     spec: &OptimizeSpec,
-    ff: &BudeForceField,
-    energy_opts: &EnergyOptions,
+    scorer: F,
     daspr_cfg: &DasprConfig,
-) -> Result<OptimizeResult, OptError> {
-    resolve_daspr_binary(daspr_cfg)?;
+) -> Result<OptimizeResult, OptError>
+where
+    F: Fn(&BundleSpec, &ScoredStructure) -> (f64, BundleEnergyReport) + Sync,
+{
+    resolve_daspr_available(daspr_cfg)?;
     let descriptors = spec.validate_and_descriptors()?;
 
     let de_result = differential_evolution(descriptors.len(), &descriptors, &spec.de, |norm_vec| {
-        match evaluate_candidate(spec, norm_vec, ff, energy_opts, daspr_cfg) {
-            Ok((_bs, report, _pdb)) => match spec.objective {
-                OptObjective::Internal => report.internal.total,
-                OptObjective::Interaction => report.interaction.total,
-            },
+        match evaluate_candidate_with_scorer(spec, norm_vec, &scorer, daspr_cfg, false) {
+            Ok((_bs, obj, _report, _pdb)) => obj,
             Err(_) => f64::INFINITY,
         }
     })?;
@@ -830,8 +889,11 @@ pub fn optimize_bundle(
         return Err(OptError::NoValidCandidate);
     }
 
-    let (best_spec, best_energy, packed_pdb) =
-        evaluate_candidate(spec, &de_result.best_norm, ff, energy_opts, daspr_cfg)?;
+    let (best_spec, best_obj, best_energy, packed_pdb) =
+        evaluate_candidate_with_scorer(spec, &de_result.best_norm, &scorer, daspr_cfg, true)?;
+    if packed_pdb.is_empty() || best_obj >= 9.9e5 {
+        return Err(OptError::NoValidCandidate);
+    }
 
     let best_parameters: Vec<NamedParamValue> = descriptors
         .iter()
@@ -870,6 +932,28 @@ pub fn optimize_bundle(
         history: de_result.history,
         boundary_warnings,
     })
+}
+
+/// Runs Differential Evolution bundle optimisation with implicit `dASPR` side-chain packing.
+pub fn optimize_bundle(
+    spec: &OptimizeSpec,
+    ff: &BudeForceField,
+    energy_opts: &EnergyOptions,
+    daspr_cfg: &DasprConfig,
+) -> Result<OptimizeResult, OptError> {
+    let objective = spec.objective;
+    optimize_bundle_with_scorer(
+        spec,
+        |_bundle_spec, structure| {
+            let report = evaluate_bundle(structure, ff, energy_opts);
+            let obj = match objective {
+                OptObjective::Internal => report.internal.total,
+                OptObjective::Interaction => report.interaction.total,
+            };
+            (obj, report)
+        },
+        daspr_cfg,
+    )
 }
 
 /// Errors produced during optimisation setup or execution.
@@ -943,6 +1027,7 @@ mod tests {
             seed: 42,
             threads: Some(2),
             store_history: true,
+            ..DeConfig::default()
         };
 
         let eval = |norm: &[f64]| -> f64 {
@@ -996,6 +1081,8 @@ helices:
         let daspr = DasprConfig {
             daspr_bin: Some(PathBuf::from("/nonexistent/dASPR")),
             rotlib_path: None,
+            backend: crate::sidechain::DasprBackend::Subprocess,
+            scratch_dir: None,
         };
         let err = optimize_bundle(&spec, &ff, &EnergyOptions::standard(), &daspr).unwrap_err();
         assert!(matches!(err, OptError::Sidechain(SidechainError::DasprNotFound(_))));

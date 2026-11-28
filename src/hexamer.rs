@@ -10,6 +10,7 @@
 //! grid batch (`rayon`) followed by Stage 3B Differential Evolution refinement on shortlisted hits.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use rand::Rng;
 use rand::SeedableRng;
@@ -20,7 +21,9 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::bundle::{build_bundle, bundle_target_sequences};
+use crate::checkpoint::{CheckpointStore, ShardSpec};
 use crate::design::{PairSurrogateModel, residue_formal_charge};
+use crate::diversity::{DiversityConfig, select_diverse_top_n};
 use crate::energy::{BudeForceField, EnergyOptions, ScoredStructure, evaluate_bundle};
 use crate::input::{
     BundleSpec, CCap, CanonicalResidue, HelixParams, HelixPlacementParams, NCap, Orientation,
@@ -36,7 +39,7 @@ use crate::optimization::{
     optimize_bundle,
 };
 use crate::probe::{AnchorParity, CHEM_GROUP_ORDER, ProbeConfig, probe_pair_interactions};
-use crate::sidechain::{DasprConfig, pack_bundle, resolve_daspr_binary};
+use crate::sidechain::{DasprConfig, pack_bundle_to_structure, resolve_daspr_available};
 
 pub(crate) const ALIPHATIC_SEAM: [CanonicalResidue; 3] = [
     CanonicalResidue::Val,
@@ -289,6 +292,12 @@ pub struct HexamerWorkflowConfig {
     pub target_params: HelixParams,
     /// Target parallel cyclic stoichiometry for coarse/DE ranking (default `6` for `C6`).
     pub target_oligomer_n: usize,
+    /// Minimum target stoichiometry in pooled `Cn` mode (default `5` for `C5..=C7`).
+    #[serde(default = "default_target_min_n")]
+    pub target_min_n: usize,
+    /// Maximum target stoichiometry in pooled `Cn` mode (default `7` for `C5..=C7`).
+    #[serde(default = "default_target_max_n")]
+    pub target_max_n: usize,
     /// Seam step schedules explored (`Strict6`, `Staggered6676`).
     pub seam_patterns: Vec<SeamPattern>,
     /// Central lumen chemistries explored (`Aromatic`, `SaltBridge`).
@@ -315,13 +324,65 @@ pub struct HexamerWorkflowConfig {
     pub de_pop_size: usize,
     /// DE generations per `(candidate, state)` refinement.
     pub de_generations: usize,
+    /// Optional DE early-stopping generation patience (default `Some(4)`).
+    #[serde(default)]
+    pub early_stop_patience: Option<usize>,
+    /// Maximum pairwise sequence identity allowed when shortlisting Stage 3B DE winners (default `0.85`).
+    #[serde(default = "default_max_seq_id")]
+    pub max_seq_identity: f64,
     /// Tail energy drop/chain tolerance flagging `still_minimizing`.
     pub tail_drop_tol_per_chain: f64,
     /// Last-generation energy drop/chain tolerance flagging `still_minimizing`.
     pub last_drop_tol_per_chain: f64,
+    /// Optional directory for Stage 3B JSONL checkpointing.
+    #[serde(default)]
+    pub checkpoint_dir: Option<PathBuf>,
+    /// Skip `(sequence, state)` DE tasks already recorded in `checkpoint_dir`.
+    #[serde(default)]
+    pub resume: bool,
+    /// Optional deterministic candidate shard (`0 <= index < total`).
+    #[serde(default)]
+    pub shard: Option<ShardSpec>,
     /// Deterministic PRNG seed.
     pub seed: u64,
     pub threads: Option<usize>,
+}
+
+fn default_target_min_n() -> usize {
+    5
+}
+
+fn default_target_max_n() -> usize {
+    7
+}
+
+fn default_max_seq_id() -> f64 {
+    0.85
+}
+
+impl HexamerWorkflowConfig {
+    /// Returns the inclusive target `Cn` band `(min_n, max_n)`.
+    pub fn resolved_target_band(&self) -> (usize, usize) {
+        let min_n = self.target_min_n.min(self.target_max_n);
+        let max_n = self.target_min_n.max(self.target_max_n);
+        if self.target_min_n == 5
+            && self.target_max_n == 7
+            && self.target_oligomer_n != 6
+            && !(min_n..=max_n).contains(&self.target_oligomer_n)
+        {
+            (self.target_oligomer_n, self.target_oligomer_n)
+        } else {
+            (min_n, max_n)
+        }
+    }
+
+    fn is_target_state(&self, target: &HexOligomerTarget) -> bool {
+        if target.is_homotypic_control() || !target.is_parallel() {
+            return false;
+        }
+        let (min_n, max_n) = self.resolved_target_band();
+        (min_n..=max_n).contains(&target.num_chains())
+    }
 }
 
 impl Default for HexamerWorkflowConfig {
@@ -332,6 +393,8 @@ impl Default for HexamerWorkflowConfig {
             c_cap: CCap::Amide,
             target_params: HelixParams::beta_6_3(),
             target_oligomer_n: 6,
+            target_min_n: 5,
+            target_max_n: 7,
             seam_patterns: vec![SeamPattern::Strict6, SeamPattern::Staggered6676],
             lumen_modes: vec![LumenMode::Aromatic, LumenMode::SaltBridge],
             exclude_arg: false,
@@ -345,8 +408,13 @@ impl Default for HexamerWorkflowConfig {
             states: HexOligomerTarget::default_panel(),
             de_pop_size: 16,
             de_generations: 12,
+            early_stop_patience: Some(4),
+            max_seq_identity: 0.85,
             tail_drop_tol_per_chain: 0.25,
             last_drop_tol_per_chain: 0.05,
+            checkpoint_dir: None,
+            resume: false,
+            shard: None,
             seed: 42,
             threads: None,
         }
@@ -436,6 +504,15 @@ pub struct HexOligomerEval {
     pub final_pop_std_per_chain: f64,
     pub boundary_hits: usize,
     #[serde(skip)]
+    pub best_pdb: String,
+}
+
+/// JSONL checkpoint record emitted per `(candidate, state)` Stage 3B evaluation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HexDeCheckpointRecord {
+    pub sequence_with_caps: String,
+    pub state_label: String,
+    pub eval: HexOligomerEval,
     pub best_pdb: String,
 }
 
@@ -695,6 +772,22 @@ fn validate_config(config: &HexamerWorkflowConfig) -> Result<(), OligomerError> 
             "target_oligomer_n must be >= 3, got {}",
             config.target_oligomer_n
         )));
+    }
+    let (tgt_min, tgt_max) = config.resolved_target_band();
+    if tgt_min < 3 || tgt_min > tgt_max {
+        return Err(OligomerError::InvalidConfig(format!(
+            "invalid target stoichiometry band C{tgt_min}..=C{tgt_max}"
+        )));
+    }
+    if !(config.max_seq_identity > 0.0 && config.max_seq_identity <= 1.0) {
+        return Err(OligomerError::InvalidConfig(format!(
+            "max_seq_identity must be in (0, 1], got {}",
+            config.max_seq_identity
+        )));
+    }
+    if let Some(shard) = config.shard {
+        ShardSpec::new(shard.index, shard.total)
+            .map_err(OligomerError::InvalidConfig)?;
     }
     config
         .target_params
@@ -1225,6 +1318,28 @@ fn run_hex_workflow_inner(
             .then_with(|| a.seq_with_caps.cmp(&b.seq_with_caps))
     });
     monomer_seeds.truncate(config.coarse_pool_size);
+    if let Some(shard) = config.shard {
+        monomer_seeds = monomer_seeds
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, _)| shard.contains(*idx + 1))
+            .map(|(_, s)| s)
+            .collect();
+        if monomer_seeds.is_empty() {
+            let (tgt_min, tgt_max) = config.resolved_target_band();
+            let target_label = if tgt_min == tgt_max {
+                format!("C{tgt_min}")
+            } else {
+                format!("C{tgt_min}-C{tgt_max}")
+            };
+            return Ok(HexamerWorkflowReport {
+                target_state_label: target_label,
+                monomers: Vec::new(),
+                coarse_evaluations: Vec::new(),
+                de_evaluations: Vec::new(),
+            });
+        }
+    }
 
     // Stage 3A: Flat-parallel coarse grid evaluation across all (candidate x target x grid)
     struct CoarseJob<'a> {
@@ -1284,8 +1399,7 @@ fn run_hex_workflow_inner(
                     return None;
                 }
                 let seqs = bundle_target_sequences(&spec).ok()?;
-                let packed = pack_bundle(&bundle, &seqs, daspr_cfg).ok()?;
-                let st = ScoredStructure::from_pdb_str(&packed).ok()?;
+                let st = pack_bundle_to_structure(&bundle, &seqs, daspr_cfg).ok()?;
                 let rep = evaluate_bundle(&st, ff, energy_opts);
                 Some((job.r, job.p, job.phi, rep.internal.total))
             };
@@ -1311,7 +1425,12 @@ fn run_hex_workflow_inner(
     let mut coarse_target_assoc = vec![f64::INFINITY; monomer_seeds.len()];
     let mut coarse_ab_gap = vec![0.0_f64; monomer_seeds.len()];
 
-    let target_label = format!("C{}", config.target_oligomer_n);
+    let (tgt_min, tgt_max) = config.resolved_target_band();
+    let target_label = if tgt_min == tgt_max {
+        format!("C{tgt_min}")
+    } else {
+        format!("C{tgt_min}-C{tgt_max}")
+    };
     for (cand_idx, seed) in monomer_seeds.iter().enumerate() {
         let mut homo_min = f64::INFINITY;
         let mut target_de = f64::INFINITY;
@@ -1336,7 +1455,7 @@ fn run_hex_workflow_inner(
             if target.is_homotypic_control() && de_assoc < homo_min {
                 homo_min = de_assoc;
             }
-            if target.label == target_label {
+            if config.is_target_state(target) && de_assoc < target_de {
                 target_de = de_assoc;
             }
 
@@ -1372,34 +1491,103 @@ fn run_hex_workflow_inner(
         sa.total_cmp(&sb).then_with(|| ia.cmp(&ib))
     });
 
-    let mut promoted_set = HashSet::new();
-    // Guarantee at least top candidate per (lumen_mode, seam_pattern) when available
+    // Guarantee top candidate per (lumen_mode, seam_pattern) first, then greedily fill top_de with diverse sequences.
+    let mut ordered_pool: Vec<usize> = Vec::with_capacity(ranked_cands.len());
+    let mut seen_pool = HashSet::new();
     for &(ref layout, lum) in &class_jobs {
-        if promoted_set.len() >= config.top_de {
-            break;
-        }
         if let Some(&idx) = ranked_cands.iter().find(|&&ci| {
-            !promoted_set.contains(&ci)
+            !seen_pool.contains(&ci)
                 && monomer_seeds[ci].lumen_mode == lum
                 && monomer_seeds[ci].layout.pattern == layout.pattern
         }) {
-            promoted_set.insert(idx);
+            seen_pool.insert(idx);
+            ordered_pool.push(idx);
         }
     }
     for &idx in &ranked_cands {
-        if promoted_set.len() >= config.top_de {
-            break;
+        if seen_pool.insert(idx) {
+            ordered_pool.push(idx);
         }
-        promoted_set.insert(idx);
     }
-
-    // Stage 3B: Full DE refinement across promoted candidates x states
-    let mut promoted_indices: Vec<usize> = promoted_set.into_iter().collect();
+    let div_cfg = DiversityConfig {
+        max_seq_identity: config.max_seq_identity,
+        require_distinct_interface: true,
+        min_per_stratum: 1,
+    };
+    let ranked_pairs: Vec<(usize, String, String, String)> = ordered_pool
+        .iter()
+        .map(|&ci| {
+            let s = &monomer_seeds[ci];
+            (
+                ci,
+                s.seq_with_caps.clone(),
+                format!("{}:{}", s.a_codes, s.b_codes),
+                format!("{}:{}", s.layout.pattern.label(), s.lumen_mode.label()),
+            )
+        })
+        .collect();
+    let mut promoted_indices: Vec<usize> = select_diverse_top_n(
+        ranked_pairs,
+        config.top_de,
+        &div_cfg,
+        |item| item.1.as_str(),
+        |item| item.2.clone(),
+        |item| item.3.clone(),
+    )
+    .into_iter()
+    .map(|(ci, _, _, _)| ci)
+    .collect();
+    if promoted_indices.len() < config.top_de {
+        for &idx in &ordered_pool {
+            if promoted_indices.len() >= config.top_de {
+                break;
+            }
+            if !promoted_indices.contains(&idx) {
+                promoted_indices.push(idx);
+            }
+        }
+    }
     promoted_indices.sort_by(|&a, &b| {
         let sa = coarse_target_assoc[a] - 0.35 * coarse_ab_gap[a];
         let sb = coarse_target_assoc[b] - 0.35 * coarse_ab_gap[b];
         sa.total_cmp(&sb).then_with(|| a.cmp(&b))
     });
+
+    let checkpoint_store = match &config.checkpoint_dir {
+        Some(dir) => Some(
+            CheckpointStore::open(dir).map_err(|e| OligomerError::Evaluation(e.to_string()))?,
+        ),
+        None => None,
+    };
+    let checkpoint_file = match config.shard {
+        Some(shard) => format!("stage3b_lumen_{}.jsonl", shard.file_tag()),
+        None => "stage3b_lumen_all.jsonl".to_string(),
+    };
+    let mut cached_de: HashMap<(String, String), (usize, HexOligomerEval)> = HashMap::new();
+    if config.resume
+        && let Some(store) = &checkpoint_store
+    {
+        let seq_to_cand: HashMap<&str, usize> = promoted_indices
+            .iter()
+            .map(|&ci| (monomer_seeds[ci].seq_with_caps.as_str(), ci))
+            .collect();
+        let records: Vec<HexDeCheckpointRecord> = if config.shard.is_some() {
+            store
+                .read_jsonl(&checkpoint_file)
+                .map_err(|e| OligomerError::Evaluation(e.to_string()))?
+        } else {
+            store
+                .read_jsonl_prefix("stage3b_lumen")
+                .map_err(|e| OligomerError::Evaluation(e.to_string()))?
+        };
+        for mut rec in records {
+            if let Some(&ci) = seq_to_cand.get(rec.sequence_with_caps.as_str()) {
+                rec.eval.candidate_id = ci + 1;
+                rec.eval.best_pdb = rec.best_pdb;
+                cached_de.insert((rec.sequence_with_caps, rec.state_label), (ci, rec.eval));
+            }
+        }
+    }
 
     let mut de_jobs = Vec::with_capacity(promoted_indices.len() * config.states.len());
     for &cand_idx in &promoted_indices {
@@ -1407,7 +1595,10 @@ fn run_hex_workflow_inner(
         let lumen_1based: HashSet<usize> =
             seed.layout.lumen_indices.iter().map(|&i| i + 1).collect();
         for (s_idx, target) in config.states.iter().enumerate() {
-            de_jobs.push((cand_idx, s_idx, seed, target, lumen_1based.clone()));
+            let key = (seed.seq_with_caps.clone(), target.label.clone());
+            if !cached_de.contains_key(&key) {
+                de_jobs.push((cand_idx, s_idx, seed, target, lumen_1based.clone()));
+            }
         }
     }
 
@@ -1458,6 +1649,8 @@ fn run_hex_workflow_inner(
                     seed: config.seed ^ ((cand_id as u64 * 131) + s_idx as u64),
                     threads: None,
                     store_history: false,
+                    early_stop_patience: config.early_stop_patience,
+                    ..DeConfig::default()
                 },
                 helices: vec![OptHelixSpec {
                     sequence: seed.seq_with_caps.clone(),
@@ -1472,6 +1665,7 @@ fn run_hex_workflow_inner(
                     minor_params: config.target_params.clone(),
                     chain_id: None,
                 }],
+                ..OptimizeSpec::default()
             };
 
             let opt_res = optimize_bundle(&opt_spec, ff, energy_opts, daspr_cfg)
@@ -1528,13 +1722,42 @@ fn run_hex_workflow_inner(
         })
         .collect();
 
+    let new_de = de_raw?;
+    if let Some(store) = &checkpoint_store {
+        for (_, eval) in &new_de {
+            let mut sanitized = eval.clone();
+            if !sanitized.min_pore_diameter_a.is_finite() {
+                sanitized.min_pore_diameter_a = 0.0;
+            }
+            if !sanitized.lumen_mean_radius_a.is_finite() {
+                sanitized.lumen_mean_radius_a = 0.0;
+            }
+            let rec = HexDeCheckpointRecord {
+                sequence_with_caps: eval.sequence_with_caps.clone(),
+                state_label: eval.state_label.clone(),
+                eval: sanitized,
+                best_pdb: eval.best_pdb.clone(),
+            };
+            store
+                .append_jsonl(&checkpoint_file, &rec)
+                .map_err(|e| OligomerError::Evaluation(e.to_string()))?;
+        }
+    }
+
     let mut de_evals_out = Vec::with_capacity(promoted_indices.len() * config.states.len());
     let mut de_by_cand: HashMap<usize, Vec<HexOligomerEval>> = HashMap::new();
-    for (cand_idx, eval) in de_raw? {
+    for (_, (cand_idx, eval)) in cached_de {
+        de_evals_out.push(eval.clone());
+        de_by_cand.entry(cand_idx).or_default().push(eval);
+    }
+    for (cand_idx, eval) in new_de {
         de_evals_out.push(eval.clone());
         de_by_cand.entry(cand_idx).or_default().push(eval);
     }
 
+    let is_target_eval = |e: &HexOligomerEval| {
+        !e.is_homotypic_control && e.is_parallel && (tgt_min..=tgt_max).contains(&e.num_chains)
+    };
     let mut monomers_out = Vec::with_capacity(monomer_seeds.len());
     for (cand_idx, seed) in monomer_seeds.iter().enumerate() {
         let evals_opt = de_by_cand.get(&cand_idx);
@@ -1544,7 +1767,10 @@ fn run_hex_workflow_inner(
                     .iter()
                     .min_by(|a, b| a.de_assoc_per_chain.total_cmp(&b.de_assoc_per_chain))
                     .expect("non-empty evaluations");
-                let target_eval = evals.iter().find(|e| e.state_label == target_label);
+                let target_eval = evals
+                    .iter()
+                    .filter(|e| is_target_eval(e))
+                    .min_by(|a, b| a.de_assoc_per_chain.total_cmp(&b.de_assoc_per_chain));
                 let t_assoc = target_eval.map_or(coarse_target_assoc[cand_idx], |e| e.de_assoc_per_chain);
                 let pore = target_eval.map_or(f64::NAN, |e| e.min_pore_diameter_a);
                 let h_min = evals
@@ -1559,7 +1785,7 @@ fn run_hex_workflow_inner(
                 };
                 let best_comp = evals
                     .iter()
-                    .filter(|e| e.state_label != target_label)
+                    .filter(|e| !is_target_eval(e))
                     .map(|e| e.de_assoc_per_chain)
                     .fold(f64::INFINITY, f64::min);
                 let c_gap = if best_comp.is_finite() && t_assoc.is_finite() {
@@ -1641,7 +1867,7 @@ pub fn design_hexamers(
     daspr_cfg: &DasprConfig,
 ) -> Result<HexamerWorkflowReport, OligomerError> {
     validate_config(config)?;
-    resolve_daspr_binary(daspr_cfg)?;
+    resolve_daspr_available(daspr_cfg)?;
 
     let owned_surrogate;
     let model = match surrogate {

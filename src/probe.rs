@@ -14,7 +14,7 @@ use crate::geometry::build_beta_helix;
 use crate::input::{
     CCap, CanonicalResidue, Chirality, HelixParams, InputError, NCap, ResidueSpec, Sequence,
 };
-use crate::sidechain::{DasprConfig, SidechainError, pack_chain, resolve_daspr_binary};
+use crate::sidechain::{DasprConfig, SidechainError, pack_chain_to_structure, resolve_daspr_available};
 
 /// Canonical 20 amino acids ordered by physicochemical group for analysis and heatmaps.
 pub const CHEM_GROUP_ORDER: [CanonicalResidue; 20] = [
@@ -617,10 +617,9 @@ fn pack_and_parse(
     let backbone_seq = sequence.as_poly_ala(true);
     let chain = build_beta_helix(&backbone_seq, params, 'A')
         .map_err(|e| ProbeError::Evaluation(e.to_string()))?;
-    let pdb = pack_chain(&chain, sequence, daspr_cfg).map_err(|e| {
+    pack_chain_to_structure(&chain, sequence, daspr_cfg).map_err(|e| {
         ProbeError::Evaluation(format!("seq={} failed: {e}", sequence.to_daspr_string()))
-    })?;
-    ScoredStructure::from_pdb_str(&pdb).map_err(|e| ProbeError::Evaluation(e.to_string()))
+    })
 }
 
 fn canonical_one_letter(aa: CanonicalResidue) -> char {
@@ -1002,7 +1001,7 @@ pub fn probe_pair_interactions(
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<ProbeReport, ProbeError> {
-    resolve_daspr_binary(daspr_cfg)?;
+    resolve_daspr_available(daspr_cfg)?;
     let plan = validate_and_plan(config)?;
 
     let (e_aa, mut rows, skipped_pairs) = if let Some(threads) = config.threads {

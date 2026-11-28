@@ -9,11 +9,16 @@
 
 pub mod abcdef;
 pub mod bundle;
+pub mod checkpoint;
+pub mod daspr_ffi;
 pub mod design;
+pub mod diversity;
 pub mod energy;
 pub mod geometry;
 pub mod hexamer;
 pub mod input;
+pub mod membrane;
+pub mod membrane_workflow;
 pub mod oligomer;
 pub mod optimization;
 pub mod pdb;
@@ -25,10 +30,13 @@ pub use abcdef::{
     AbcdefWorkflowConfig, AbcdefWorkflowReport, design_abcdef_hexamers,
 };
 pub use bundle::{Bundle, build_bundle, bundle_target_sequences, supercoil_samples};
+pub use checkpoint::{CampaignManifest, CheckpointStore, ShardSpec, load_or_build_surrogate};
 pub use design::{
     DesignCandidate, DesignConfig, DesignConstraints, DesignError, DesignReport, FrameMode,
-    PairSurrogateModel, design_sequences, residue_formal_charge,
+    MonomerNegativeDesignConfig, PairSurrogateModel, design_sequences, residue_formal_charge,
+    run_monomer_campaign,
 };
+pub use diversity::{DiversityConfig, select_diverse_top_n, sequence_identity};
 pub use energy::{
     AtomFfParams, BudeForceField, BundleEnergyReport, ElectrostaticType, EnergyError,
     EnergyOptions, EnergyScore, PairInteraction, SasaReport, ScoredAtom, ScoredChain,
@@ -41,9 +49,21 @@ pub use geometry::{
     improper_chirality_deg, kabsch_rmsd,
 };
 pub use hexamer::{
-    HexCoarseEval, HexMonomerCandidate, HexOligomerEval, HexOligomerTarget, HexSeamLayout,
-    HexStateKind, HexamerWorkflowConfig, HexamerWorkflowReport, LumenMode, design_hexamers,
-    measure_pore_diameter_angstrom,
+    HexCoarseEval, HexDeCheckpointRecord, HexMonomerCandidate, HexOligomerEval,
+    HexOligomerTarget, HexSeamLayout, HexStateKind, HexamerWorkflowConfig,
+    HexamerWorkflowReport, LumenMode, design_hexamers, measure_pore_diameter_angstrom,
+};
+pub use membrane::{
+    MembraneEnergyReport, MembraneParams, MembraneSasaReport, canonical_residue_from_pdb_code,
+    compute_membrane_sasa_and_solvation, core_fraction, evaluate_membrane_bundle,
+    evaluate_membrane_monomer, interface_weight, measure_axial_pore_profile, transfer_dg_core,
+    transfer_dg_interface,
+};
+pub use membrane_workflow::{
+    AxialZone, MembraneCoarseEval, MembraneDeCheckpointRecord, MembraneInterfaceGrammar,
+    MembraneLayout, MembraneLumenGrammar, MembraneMonomerCandidate, MembraneOligomerEval,
+    MembraneOligomerTarget, MembraneWorkflowConfig, MembraneWorkflowReport,
+    design_membrane_oligomers,
 };
 pub use input::{
     BundleSpec, CCap, CanonicalResidue, Chirality, Handedness, HelixParams, HelixPlacementParams,
@@ -57,14 +77,15 @@ pub use oligomer::{
 pub use optimization::{
     ConvergenceStats, DeConfig, DeSolverResult, EvalRecord, GenerationStats, NamedParamValue,
     OptError, OptHelixSpec, OptObjective, OptimizeResult, OptimizeSpec, ParamDescriptor, ParamRange,
-    ParamValue, differential_evolution, optimize_bundle,
+    ParamValue, differential_evolution, optimize_bundle, optimize_bundle_with_scorer,
 };
-pub use pdb::{bundle_to_pdb_string, to_pdb_string, write_bundle_pdb, write_pdb};
+pub use pdb::{bundle_to_pdb_string, scored_structure_to_pdb_string, to_pdb_string, write_bundle_pdb, write_pdb};
 pub use probe::{
     AnchorParity, CHEM_GROUP_ORDER, PairProbeRow, ParityComparison, ProbeConfig, ProbeError,
     ProbeReport, RankBy, SkippedPair, compute_parity_comparisons, probe_pair_interactions,
 };
 pub use sidechain::{
-    DasprConfig, SidechainError, normalize_daspr_pdb, pack_bundle, pack_chain, pack_pdb_with_daspr,
-    reattach_caps_and_oxt, resolve_daspr_binary,
+    DasprBackend, DasprConfig, SidechainError, normalize_daspr_pdb, pack_bundle,
+    pack_bundle_to_structure, pack_chain, pack_chain_to_structure, pack_pdb_with_daspr,
+    reattach_caps_and_oxt, resolve_daspr_available, resolve_daspr_binary, resolve_scratch_dir,
 };

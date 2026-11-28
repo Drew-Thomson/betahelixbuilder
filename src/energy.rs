@@ -826,7 +826,7 @@ pub struct SasaReport {
     pub buried_sc_hydro_fraction: f64,
 }
 
-fn bondi_vdw_radius(element: &str, atom_name: &str) -> f64 {
+pub(crate) fn bondi_vdw_radius(element: &str, atom_name: &str) -> f64 {
     let elem = element.trim().to_ascii_uppercase();
     let code = if !elem.is_empty() {
         elem.as_str()
@@ -843,7 +843,7 @@ fn bondi_vdw_radius(element: &str, atom_name: &str) -> f64 {
     }
 }
 
-fn fibonacci_unit_sphere(n_pts: usize) -> Vec<[f64; 3]> {
+pub(crate) fn fibonacci_unit_sphere(n_pts: usize) -> Vec<[f64; 3]> {
     let n = n_pts.max(12);
     let golden_angle = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
     let mut pts = Vec::with_capacity(n);

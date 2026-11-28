@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rand::Rng;
 use rand::SeedableRng;
@@ -21,15 +21,25 @@ use rayon::ThreadPoolBuilder;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::energy::{BudeForceField, EnergyOptions, EnergyScore, ScoredStructure, internal_energy};
+use crate::bundle::{build_bundle, bundle_target_sequences};
+use crate::checkpoint::{CheckpointStore, ShardSpec};
+use crate::diversity::{DiversityConfig, select_diverse_top_n};
+use crate::energy::{
+    BudeForceField, EnergyOptions, EnergyScore, compute_buried_sasa, internal_energy,
+};
 use crate::geometry::build_beta_helix;
 use crate::input::{
-    CCap, CanonicalResidue, Chirality, Handedness, HelixParams, InputError, NCap, Sequence,
+    BundleSpec, CCap, CanonicalResidue, Chirality, Handedness, HelixParams, HelixPlacementParams,
+    InputError, NCap, Orientation, Sequence, Symmetry, TwistMode,
 };
+use crate::pdb::scored_structure_to_pdb_string;
 use crate::probe::{
     AnchorParity, CHEM_GROUP_ORDER, ProbeConfig, ProbeError, ProbeReport, probe_pair_interactions,
 };
-use crate::sidechain::{DasprConfig, SidechainError, pack_chain, resolve_daspr_binary};
+use crate::sidechain::{
+    DasprConfig, SidechainError, pack_bundle_to_structure, pack_chain_to_structure,
+    resolve_daspr_available,
+};
 
 const FWD_OFFSETS: [isize; 4] = [1, 5, 6, 7];
 
@@ -517,8 +527,46 @@ impl PairSurrogateModel {
     }
 }
 
+/// Configuration for monomer anti-oligomerization negative design, diversity, and checkpointing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonomerNegativeDesignConfig {
+    /// Run `C2` and `D1` coarse dimer negative screen + buried hydrophobic SASA check.
+    pub check_monomer_specificity: bool,
+    /// Maximum pairwise stereochemical identity (`0.80..=0.90`, default `0.85`).
+    pub max_seq_identity: f64,
+    /// Minimum required 3D right-handed monomer gap `E_decoy - E_target`.
+    pub min_monomer_hand_gap: f64,
+    /// Maximum allowed buried side-chain hydrophobic SASA (Å^2/chain) in `C2`/`D1` dimers.
+    pub max_dimer_buried_hydro_sasa: f64,
+    /// Minimum tolerated per-chain dimer association energy `dE_assoc/chain` (more negative = stronger undesired dimer).
+    pub min_dimer_de_assoc: f64,
+    /// Optional checkpoint directory for resumable JSONL execution.
+    pub checkpoint_dir: Option<PathBuf>,
+    /// Resume from existing JSONL checkpoints in `checkpoint_dir`.
+    pub resume: bool,
+    /// Optional shard filter for distributed execution.
+    pub shard: Option<ShardSpec>,
+}
+
+impl Default for MonomerNegativeDesignConfig {
+    fn default() -> Self {
+        Self {
+            check_monomer_specificity: false,
+            max_seq_identity: 0.85,
+            min_monomer_hand_gap: 6.0,
+            max_dimer_buried_hydro_sasa: 45.0,
+            min_dimer_de_assoc: -3.0,
+            checkpoint_dir: None,
+            resume: false,
+            shard: None,
+        }
+    }
+}
+
 /// Configuration for repetitive stability & handedness-specific beta-helix design.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DesignConfig {
     /// Designed peptide length in residues (default `30`, 5 turns of 6 residues).
     pub length: usize,
@@ -548,6 +596,8 @@ pub struct DesignConfig {
     pub seed: u64,
     /// Optional Rayon thread count limit.
     pub threads: Option<usize>,
+    /// Optional negative-design, diversity, and checkpointing configuration.
+    pub negative_design: MonomerNegativeDesignConfig,
 }
 
 impl Default for DesignConfig {
@@ -567,6 +617,7 @@ impl Default for DesignConfig {
             refine_top_n: 4,
             seed: 42,
             threads: None,
+            negative_design: MonomerNegativeDesignConfig::default(),
         }
     }
 }
@@ -575,6 +626,8 @@ impl Default for DesignConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DesignCandidate {
     pub rank: usize,
+    #[serde(default)]
+    pub subclass_label: String,
     pub sequence_with_caps: String,
     pub sequence_core: String,
     pub frame_a: String,
@@ -599,6 +652,14 @@ pub struct DesignCandidate {
     pub e_3d_hand_gap: f64,
     pub de_3d_vs_ala_host: f64,
     pub score_3d: f64,
+    #[serde(default)]
+    pub c2_min_de_assoc_per_chain: Option<f64>,
+    #[serde(default)]
+    pub d1_min_de_assoc_per_chain: Option<f64>,
+    #[serde(default)]
+    pub dimer_max_buried_hydro_sasa: Option<f64>,
+    #[serde(default)]
+    pub passed_monomer_gate: bool,
     pub pareto_optimal: bool,
     pub refined_termini: bool,
     #[serde(skip)]
@@ -667,12 +728,16 @@ impl DesignReport {
     /// Exports all Stage-2 ranked candidates as CSV.
     pub fn to_csv(&self) -> String {
         let mut out = String::from(
-            "rank,sequence_with_caps,sequence_core,frame_a,frame_b,alternating_cols,net_charge,trp_tyr_count,aromatic_count,aliphatic_count,polar_count,surr_target_dE,surr_decoy_dE,surr_hand_gap,e_3d_target,e_3d_target_steric,e_3d_target_desolvation,e_3d_target_charge,e_3d_decoy,e_3d_decoy_steric,e_3d_decoy_desolvation,e_3d_decoy_charge,e_3d_hand_gap,dE_3d_vs_ala_host,score_3d,pareto_optimal,refined_termini\n",
+            "rank,subclass,sequence_with_caps,sequence_core,frame_a,frame_b,alternating_cols,net_charge,trp_tyr_count,aromatic_count,aliphatic_count,polar_count,surr_target_dE,surr_decoy_dE,surr_hand_gap,e_3d_target,e_3d_target_steric,e_3d_target_desolvation,e_3d_target_charge,e_3d_decoy,e_3d_decoy_steric,e_3d_decoy_desolvation,e_3d_decoy_charge,e_3d_hand_gap,dE_3d_vs_ala_host,score_3d,c2_min_de_assoc_per_chain,d1_min_de_assoc_per_chain,dimer_max_buried_hydro_sasa,passed_monomer_gate,pareto_optimal,refined_termini\n",
         );
         for c in &self.candidates {
+            let c2_s = c.c2_min_de_assoc_per_chain.map_or(String::new(), |v| format!("{v:.6}"));
+            let d1_s = c.d1_min_de_assoc_per_chain.map_or(String::new(), |v| format!("{v:.6}"));
+            let sasa_s = c.dimer_max_buried_hydro_sasa.map_or(String::new(), |v| format!("{v:.3}"));
             out.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{}\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{},{},{},{},{}\n",
                 c.rank,
+                c.subclass_label,
                 c.sequence_with_caps,
                 c.sequence_core,
                 c.frame_a,
@@ -697,6 +762,10 @@ impl DesignReport {
                 c.e_3d_hand_gap,
                 c.de_3d_vs_ala_host,
                 c.score_3d,
+                c2_s,
+                d1_s,
+                sasa_s,
+                c.passed_monomer_gate,
                 c.pareto_optimal,
                 c.refined_termini
             ));
@@ -1314,6 +1383,7 @@ fn evaluate_pair_3d(
     ff: &BudeForceField,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
+    emit_pdb: bool,
 ) -> Result<Eval3dResult, DesignError> {
     let bb_seq = seq.as_poly_ala(true);
     let tgt_chain = build_beta_helix(&bb_seq, target_params, 'A')
@@ -1321,13 +1391,17 @@ fn evaluate_pair_3d(
     let dec_chain = build_beta_helix(&bb_seq, decoy_params, 'A')
         .map_err(|e| DesignError::Evaluation(e.to_string()))?;
 
-    let tgt_pdb = pack_chain(&tgt_chain, seq, daspr_cfg)?;
-    let dec_pdb = pack_chain(&dec_chain, seq, daspr_cfg)?;
+    let tgt_struct = pack_chain_to_structure(&tgt_chain, seq, daspr_cfg)?;
+    let dec_struct = pack_chain_to_structure(&dec_chain, seq, daspr_cfg)?;
 
-    let tgt_struct = ScoredStructure::from_pdb_str(&tgt_pdb)
-        .map_err(|e| DesignError::Evaluation(e.to_string()))?;
-    let dec_struct = ScoredStructure::from_pdb_str(&dec_pdb)
-        .map_err(|e| DesignError::Evaluation(e.to_string()))?;
+    let (tgt_pdb, dec_pdb) = if emit_pdb {
+        (
+            scored_structure_to_pdb_string(&tgt_struct),
+            scored_structure_to_pdb_string(&dec_struct),
+        )
+    } else {
+        (String::new(), String::new())
+    };
 
     Ok(Eval3dResult {
         e_tgt: internal_energy(&tgt_struct, ff, energy_opts),
@@ -1335,6 +1409,78 @@ fn evaluate_pair_3d(
         tgt_pdb,
         dec_pdb,
     })
+}
+
+fn screen_monomer_anti_oligomerization(
+    seq_with_caps: &str,
+    e_mono_r: f64,
+    params: &HelixParams,
+    ff: &BudeForceField,
+    energy_opts: &EnergyOptions,
+    daspr_cfg: &DasprConfig,
+) -> (f64, f64, f64) {
+    let r_min_minor = 0.5 * (params.radius_l + params.radius_d);
+    let radii = [
+        r_min_minor + 3.0,
+        r_min_minor + 3.8,
+        r_min_minor + 4.6,
+    ];
+    let pitches = [-140.0, 260.0];
+    let phis = [0.0, 90.0];
+
+    let eval_sym = |sym: Symmetry| -> (f64, f64) {
+        let mut poses = Vec::with_capacity(radii.len() * pitches.len() * phis.len());
+        for &r in &radii {
+            for &p in &pitches {
+                for &phi in &phis {
+                    poses.push((r, p, phi));
+                }
+            }
+        }
+        let best_pose = poses
+            .par_iter()
+            .filter_map(|&(r, p, phi)| {
+                let spec = BundleSpec {
+                    symmetry: sym,
+                    keep_gly: true,
+                    pack: true,
+                    helices: vec![HelixPlacementParams {
+                        sequence: seq_with_caps.to_string(),
+                        bundle_radius: r,
+                        pitch: Some(p),
+                        phi_c_alpha_deg: phi,
+                        azimuth_deg: None,
+                        z_offset: 0.0,
+                        orientation: Orientation::Parallel,
+                        twist_mode: TwistMode::UncoupledLabFrame,
+                        minor_params: params.clone(),
+                        chain_id: None,
+                    }],
+                };
+                let bundle = build_bundle(&spec).ok()?;
+                if bundle.min_interchain_ca_distance().is_some_and(|d| d < 4.0) {
+                    return None;
+                }
+                let seqs = bundle_target_sequences(&spec).ok()?;
+                let st = pack_bundle_to_structure(&bundle, &seqs, daspr_cfg).ok()?;
+                let e_int = internal_energy(&st, ff, energy_opts).total;
+                let de_assoc = e_int / 2.0 - e_mono_r;
+                Some((de_assoc, st))
+            })
+            .min_by(|(a, _), (b, _)| a.total_cmp(b));
+
+        match best_pose {
+            Some((min_de, st)) => {
+                let sasa = compute_buried_sasa(&st, ff, 1.4, 48).buried_sc_hydro_per_chain;
+                (min_de, sasa)
+            }
+            None => (0.0, 0.0),
+        }
+    };
+
+    let (c2_de, c2_sasa) = eval_sym(Symmetry::Cn(2));
+    let (d1_de, d1_sasa) = eval_sym(Symmetry::Dn(1));
+    (c2_de, d1_de, c2_sasa.max(d1_sasa))
 }
 
 struct Eval3dCtx<'a> {
@@ -1449,6 +1595,7 @@ fn refine_candidate_termini_3d(
                     ctx.ff,
                     ctx.energy_opts,
                     ctx.daspr_cfg,
+                    true,
                 )?;
                 Ok((ix, res))
             })
@@ -1504,6 +1651,7 @@ fn run_design_pipeline(
         ff,
         energy_opts,
         daspr_cfg,
+        false,
     )?;
 
     let mut stage2_items: Vec<(Vec<usize>, DesignCandidate)> = shortlist
@@ -1517,15 +1665,35 @@ fn run_design_pipeline(
                 ff,
                 energy_opts,
                 daspr_cfg,
+                true,
             )
             .ok()?;
             let gap = res.e_dec.total - res.e_tgt.total;
+            let seq_caps = format_with_caps(&seq);
+            let (c2_de, d1_de, max_sasa, passed_gate) = if config.negative_design.check_monomer_specificity {
+                let (c2, d1, ms) = screen_monomer_anti_oligomerization(
+                    &seq_caps,
+                    res.e_tgt.total,
+                    &config.target_params,
+                    ff,
+                    energy_opts,
+                    daspr_cfg,
+                );
+                let ok = gap >= config.negative_design.min_monomer_hand_gap
+                    && c2 >= config.negative_design.min_dimer_de_assoc
+                    && d1 >= config.negative_design.min_dimer_de_assoc
+                    && ms <= config.negative_design.max_dimer_buried_hydro_sasa;
+                (Some(c2), Some(d1), Some(ms), ok)
+            } else {
+                (None, None, None, gap >= config.negative_design.min_monomer_hand_gap)
+            };
             let score_3d = res.e_tgt.total - config.specificity_weight * gap;
             Some((
                 s1.indices.clone(),
                 DesignCandidate {
                     rank: 0,
-                    sequence_with_caps: format_with_caps(&seq),
+                    subclass_label: "default".to_string(),
+                    sequence_with_caps: seq_caps,
                     sequence_core: seq.to_daspr_string(),
                     frame_a: s1.frame_a.clone(),
                     frame_b: s1.frame_b.clone(),
@@ -1549,6 +1717,10 @@ fn run_design_pipeline(
                     e_3d_hand_gap: gap,
                     de_3d_vs_ala_host: res.e_tgt.total - host_3d.e_tgt.total,
                     score_3d,
+                    c2_min_de_assoc_per_chain: c2_de,
+                    d1_min_de_assoc_per_chain: d1_de,
+                    dimer_max_buried_hydro_sasa: max_sasa,
+                    passed_monomer_gate: passed_gate,
                     pareto_optimal: false,
                     refined_termini: false,
                     target_pdb: res.tgt_pdb,
@@ -1617,7 +1789,7 @@ pub fn design_sequences(
     daspr_cfg: &DasprConfig,
 ) -> Result<DesignReport, DesignError> {
     validate_design_config(config)?;
-    resolve_daspr_binary(daspr_cfg)?;
+    resolve_daspr_available(daspr_cfg)?;
 
     let owned_surrogate;
     let model = match surrogate {
@@ -1649,6 +1821,314 @@ pub fn design_sequences(
         pool.install(|| run_design_pipeline(config, model, ff, energy_opts, daspr_cfg))
     } else {
         run_design_pipeline(config, model, ff, energy_opts, daspr_cfg)
+    }
+}
+
+/// Runs a multi-subclass, checkpointed, diversity-clustered monomer campaign (~100 candidates)
+/// with explicit `C2`/`D1` anti-oligomerization negative design.
+pub fn run_monomer_campaign(
+    base_cfg: &DesignConfig,
+    target_n: usize,
+    surrogate: Option<&PairSurrogateModel>,
+    ff: &BudeForceField,
+    energy_opts: &EnergyOptions,
+    daspr_cfg: &DasprConfig,
+) -> Result<DesignReport, DesignError> {
+    validate_design_config(base_cfg)?;
+    resolve_daspr_available(daspr_cfg)?;
+
+    let owned_surrogate;
+    let model = match surrogate {
+        Some(s) => s,
+        None => {
+            let probe_cfg = ProbeConfig {
+                minor_params: base_cfg.target_params.clone(),
+                anchor: AnchorParity::Both,
+                threads: base_cfg.threads,
+                ..ProbeConfig::default()
+            };
+            let report = probe_pair_interactions(&probe_cfg, ff, energy_opts, daspr_cfg)?;
+            owned_surrogate =
+                PairSurrogateModel::from_probe_report(&report, base_cfg.target_params.handedness)?;
+            &owned_surrogate
+        }
+    };
+
+    let run_inner = || -> Result<DesignReport, DesignError> {
+        let decoy_params = base_cfg.target_params.mirror_enantiomer();
+        let host_indices = vec![residue_index(CanonicalResidue::Ala); base_cfg.length];
+        let host_seq = indices_to_sequence(&host_indices, base_cfg.n_cap, base_cfg.c_cap);
+        let host_3d = evaluate_pair_3d(
+            &host_seq,
+            &base_cfg.target_params,
+            &decoy_params,
+            ff,
+            energy_opts,
+            daspr_cfg,
+            false,
+        )?;
+
+        let subclasses: Vec<(&'static str, FrameMode, i32, i32)> = vec![
+            ("pos_alt2", FrameMode::Alternating { max_alternating_cols: 2 }, 1, 4),
+            ("pos_alt3", FrameMode::Alternating { max_alternating_cols: 3 }, 1, 4),
+            ("neg_alt2", FrameMode::Alternating { max_alternating_cols: 2 }, -4, -1),
+            ("strict6_pos", FrameMode::Strict, 0, 5),
+        ];
+
+        let mut combined_s1: Vec<(String, Stage1Candidate)> = Vec::new();
+        let mut seen_cores = HashSet::new();
+        for (sub_idx, &(label, frame_mode, q_min, q_max)) in subclasses.iter().enumerate() {
+            let mut sub_cfg = base_cfg.clone();
+            sub_cfg.frame_mode = frame_mode;
+            sub_cfg.seed = base_cfg.seed ^ ((sub_idx as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95));
+            sub_cfg.constraints.allow_cys = false;
+            sub_cfg.constraints.allow_met = false;
+            sub_cfg.constraints.no_aliphatic_ladders = true;
+            sub_cfg.constraints.max_aromatic = Some(sub_cfg.constraints.max_aromatic.unwrap_or(3));
+            sub_cfg.constraints.max_aliphatic = Some(sub_cfg.constraints.max_aliphatic.unwrap_or(5));
+            sub_cfg.constraints.min_polar = sub_cfg.constraints.min_polar.max(15);
+            sub_cfg.constraints.min_trp_tyr = sub_cfg.constraints.min_trp_tyr.max(1);
+            sub_cfg.constraints.min_net_charge = q_min;
+            sub_cfg.constraints.max_net_charge = q_max;
+
+            if validate_design_config(&sub_cfg).is_err() {
+                continue;
+            }
+            if let Ok(pool) = run_stage1_sa(model, &sub_cfg) {
+                for item in pool {
+                    let core = indices_to_sequence(&item.indices, sub_cfg.n_cap, sub_cfg.c_cap)
+                        .to_daspr_string();
+                    if seen_cores.insert(core) {
+                        combined_s1.push((label.to_string(), item));
+                    }
+                }
+            }
+        }
+        let stage1_unique = combined_s1.len();
+        if combined_s1.is_empty() {
+            return Err(DesignError::Evaluation(
+                "monomer campaign Stage-1 produced zero candidates".to_string(),
+            ));
+        }
+        combined_s1.sort_by(|a, b| {
+            let sa = a.1.surr_target_de - base_cfg.specificity_weight * a.1.surr_hand_gap;
+            let sb = b.1.surr_target_de - base_cfg.specificity_weight * b.1.surr_hand_gap;
+            sa.total_cmp(&sb).then_with(|| a.1.indices.cmp(&b.1.indices))
+        });
+
+        let pre_pool_cap = (target_n * 3).max(base_cfg.top_k_3d);
+        let pre_div_cfg = DiversityConfig {
+            max_seq_identity: (base_cfg.negative_design.max_seq_identity + 0.05).min(0.92),
+            require_distinct_interface: false,
+            min_per_stratum: (pre_pool_cap / 5).max(1),
+        };
+        let mut s1_tagged: Vec<(String, String, Stage1Candidate)> = combined_s1
+            .into_iter()
+            .map(|(lbl, s1)| {
+                let core = indices_to_sequence(&s1.indices, base_cfg.n_cap, base_cfg.c_cap)
+                    .to_daspr_string();
+                (lbl, core, s1)
+            })
+            .collect();
+        s1_tagged = select_diverse_top_n(
+            s1_tagged,
+            pre_pool_cap,
+            &pre_div_cfg,
+            |x| &x.1,
+            |_| String::new(),
+            |x| x.0.clone(),
+        );
+
+        let store = match &base_cfg.negative_design.checkpoint_dir {
+            Some(dir) => Some(CheckpointStore::open(dir).map_err(|e| DesignError::Io(e.to_string()))?),
+            None => None,
+        };
+        let ckpt_name = match base_cfg.negative_design.shard {
+            Some(sh) => format!("stage2_monomers_{}.jsonl", sh.file_tag()),
+            None => "stage2_monomers.jsonl".to_string(),
+        };
+        let mut resumed: HashMap<String, DesignCandidate> = HashMap::new();
+        if base_cfg.negative_design.resume
+            && let Some(st) = &store
+        {
+            for rec in st
+                .read_jsonl::<DesignCandidate>(&ckpt_name)
+                .map_err(|e| DesignError::Io(e.to_string()))?
+            {
+                resumed.insert(rec.sequence_core.clone(), rec);
+            }
+        }
+
+        let eval_jobs: Vec<(usize, String, String, Stage1Candidate)> = s1_tagged
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, (lbl, core, s1))| {
+                let cid = idx + 1;
+                if let Some(sh) = base_cfg.negative_design.shard
+                    && !sh.contains(cid)
+                {
+                    return None;
+                }
+                Some((cid, lbl, core, s1))
+            })
+            .collect();
+
+        let evaluated: Vec<DesignCandidate> = eval_jobs
+            .par_iter()
+            .filter_map(|(_cid, lbl, core, s1)| {
+                if let Some(prev) = resumed.get(core) {
+                    return Some(prev.clone());
+                }
+                let seq = indices_to_sequence(&s1.indices, base_cfg.n_cap, base_cfg.c_cap);
+                let res = evaluate_pair_3d(
+                    &seq,
+                    &base_cfg.target_params,
+                    &decoy_params,
+                    ff,
+                    energy_opts,
+                    daspr_cfg,
+                    false,
+                )
+                .ok()?;
+                let gap = res.e_dec.total - res.e_tgt.total;
+                let seq_caps = format_with_caps(&seq);
+                let (c2_de, d1_de, max_sasa, passed_gate) =
+                    if base_cfg.negative_design.check_monomer_specificity
+                        && gap >= base_cfg.negative_design.min_monomer_hand_gap
+                    {
+                        let (c2, d1, ms) = screen_monomer_anti_oligomerization(
+                            &seq_caps,
+                            res.e_tgt.total,
+                            &base_cfg.target_params,
+                            ff,
+                            energy_opts,
+                            daspr_cfg,
+                        );
+                        let ok = c2 >= base_cfg.negative_design.min_dimer_de_assoc
+                            && d1 >= base_cfg.negative_design.min_dimer_de_assoc
+                            && ms <= base_cfg.negative_design.max_dimer_buried_hydro_sasa;
+                        (Some(c2), Some(d1), Some(ms), ok)
+                    } else {
+                        (
+                            None,
+                            None,
+                            None,
+                            gap >= base_cfg.negative_design.min_monomer_hand_gap,
+                        )
+                    };
+                let cand = DesignCandidate {
+                    rank: 0,
+                    subclass_label: lbl.clone(),
+                    sequence_with_caps: seq_caps,
+                    sequence_core: core.clone(),
+                    frame_a: s1.frame_a.clone(),
+                    frame_b: s1.frame_b.clone(),
+                    alternating_cols: s1.alternating_cols,
+                    net_charge: s1.net_charge,
+                    trp_tyr_count: s1.trp_tyr_count,
+                    aromatic_count: s1.aromatic_count,
+                    aliphatic_count: s1.aliphatic_count,
+                    polar_count: s1.polar_count,
+                    surr_target_de_vs_ala: s1.surr_target_de,
+                    surr_decoy_de_vs_ala: s1.surr_decoy_de,
+                    surr_hand_gap: s1.surr_hand_gap,
+                    e_3d_target: res.e_tgt.total,
+                    e_3d_target_steric: res.e_tgt.steric,
+                    e_3d_target_desolvation: res.e_tgt.desolvation,
+                    e_3d_target_charge: res.e_tgt.charge,
+                    e_3d_decoy: res.e_dec.total,
+                    e_3d_decoy_steric: res.e_dec.steric,
+                    e_3d_decoy_desolvation: res.e_dec.desolvation,
+                    e_3d_decoy_charge: res.e_dec.charge,
+                    e_3d_hand_gap: gap,
+                    de_3d_vs_ala_host: res.e_tgt.total - host_3d.e_tgt.total,
+                    score_3d: res.e_tgt.total - base_cfg.specificity_weight * gap,
+                    c2_min_de_assoc_per_chain: c2_de,
+                    d1_min_de_assoc_per_chain: d1_de,
+                    dimer_max_buried_hydro_sasa: max_sasa,
+                    passed_monomer_gate: passed_gate,
+                    pareto_optimal: false,
+                    refined_termini: false,
+                    target_pdb: String::new(),
+                    decoy_pdb: String::new(),
+                };
+                if let Some(st) = &store {
+                    let _ = st.append_jsonl(&ckpt_name, &cand);
+                }
+                Some(cand)
+            })
+            .collect();
+
+        let mut ranked = evaluated;
+        ranked.sort_by(|a, b| {
+            b.passed_monomer_gate
+                .cmp(&a.passed_monomer_gate)
+                .then_with(|| a.score_3d.total_cmp(&b.score_3d))
+                .then_with(|| a.sequence_core.cmp(&b.sequence_core))
+        });
+
+        let div_cfg = DiversityConfig {
+            max_seq_identity: base_cfg.negative_design.max_seq_identity,
+            require_distinct_interface: false,
+            min_per_stratum: (target_n / 6).max(1),
+        };
+        let mut selected = select_diverse_top_n(
+            ranked,
+            target_n,
+            &div_cfg,
+            |c| &c.sequence_core,
+            |_| String::new(),
+            |c| c.subclass_label.clone(),
+        );
+
+        // Populate PDB strings only for final selected winners.
+        selected.par_iter_mut().for_each(|cand| {
+            if let Ok(seq) = Sequence::parse(&cand.sequence_with_caps)
+                && let Ok(res) = evaluate_pair_3d(
+                    &seq,
+                    &base_cfg.target_params,
+                    &decoy_params,
+                    ff,
+                    energy_opts,
+                    daspr_cfg,
+                    true,
+                )
+            {
+                cand.target_pdb = res.tgt_pdb;
+                cand.decoy_pdb = res.dec_pdb;
+            }
+        });
+
+        let pareto_3d = mark_pareto_flags(&selected, |c| c.e_3d_target, |c| c.e_3d_hand_gap);
+        for (idx, cand) in selected.iter_mut().enumerate() {
+            cand.rank = idx + 1;
+            cand.pareto_optimal = pareto_3d[idx];
+        }
+
+        Ok(DesignReport {
+            host_baseline_sequence: format_with_caps(&host_seq),
+            host_3d_target_energy: host_3d.e_tgt.total,
+            host_3d_decoy_energy: host_3d.e_dec.total,
+            target_handedness: base_cfg.target_params.handedness,
+            specificity_weight: base_cfg.specificity_weight,
+            stage1_unique_candidates: stage1_unique,
+            candidates: selected,
+        })
+    };
+
+    if let Some(threads) = base_cfg.threads {
+        if threads == 0 {
+            return Err(DesignError::InvalidConfig(
+                "threads must be >= 1".to_string(),
+            ));
+        }
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(|e| DesignError::Evaluation(e.to_string()))?;
+        pool.install(run_inner)
+    } else {
+        run_inner()
     }
 }
 

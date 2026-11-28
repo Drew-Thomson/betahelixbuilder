@@ -8,22 +8,44 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::{Deserialize, Serialize};
+
 use crate::bundle::Bundle;
+use crate::daspr_ffi::{is_embedded_ffi_compiled, pack_chains_in_memory, resolve_rotlib_path};
+use crate::energy::ScoredStructure;
 use crate::geometry::Chain;
 use crate::input::{CanonicalResidue, Sequence};
 use crate::pdb::{
-    PdbAtomRecord, bundle_to_daspr_input_pdb, to_daspr_input_pdb, write_atom_record,
+    PdbAtomRecord, bundle_to_daspr_input_pdb, scored_structure_to_pdb_string,
+    to_daspr_input_pdb, write_atom_record,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Configuration for invoking the external `dASPR` side-chain packer.
+/// Execution backend for `dASPR` side-chain packing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DasprBackend {
+    /// Use embedded C++ FFI when compiled & rotlib is available, else fall back to subprocess.
+    #[default]
+    Auto,
+    /// Require in-process embedded C++ FFI (`dun2010_mirror.bin` loaded once in RAM).
+    EmbeddedFfi,
+    /// Invoke the external `dASPR` binary via subprocess and temp files.
+    Subprocess,
+}
+
+/// Configuration for invoking `dASPR` side-chain packing (in-process FFI or external subprocess).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DasprConfig {
     /// Explicit path to the `dASPR` executable (falls back to `DASPR_BIN` env, `PATH`, or `~/dASPR/dASPR`).
     pub daspr_bin: Option<PathBuf>,
-    /// Optional path to `dun2010_mirror.bin` passed via `-r`.
+    /// Optional path to `dun2010_mirror.bin` passed via `-r` or loaded into FFI cache.
     pub rotlib_path: Option<PathBuf>,
+    /// Packing execution backend (`Auto` default prefers embedded FFI).
+    pub backend: DasprBackend,
+    /// Optional scratch directory for subprocess temp files (auto-prefers `/dev/shm` when writable).
+    pub scratch_dir: Option<PathBuf>,
 }
 
 /// Errors produced during side-chain packing with `dASPR`.
@@ -73,10 +95,10 @@ struct TempPathGuard {
 }
 
 impl TempPathGuard {
-    fn new(prefix: &str, ext: &str) -> Self {
+    fn new_in(dir: &Path, prefix: &str, ext: &str) -> Self {
         let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let path = env::temp_dir().join(format!("{prefix}_{pid}_{id}.{ext}"));
+        let path = dir.join(format!("{prefix}_{pid}_{id}.{ext}"));
         Self { path }
     }
 }
@@ -85,6 +107,63 @@ impl Drop for TempPathGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
+}
+
+/// Resolves the scratch directory for subprocess temp files (`config.scratch_dir` -> `DASPR_SCRATCH_DIR` -> `/dev/shm` -> `env::temp_dir()`).
+pub fn resolve_scratch_dir(config: &DasprConfig) -> PathBuf {
+    if let Some(dir) = &config.scratch_dir
+        && dir.is_dir()
+    {
+        return dir.clone();
+    }
+    if let Ok(env_dir) = env::var("DASPR_SCRATCH_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    let shm = Path::new("/dev/shm");
+    if shm.is_dir()
+        && fs::metadata(shm)
+            .map(|m| !m.permissions().readonly())
+            .unwrap_or(false)
+    {
+        return shm.to_path_buf();
+    }
+    env::temp_dir()
+}
+
+/// Returns `true` if `config` should execute via embedded FFI rather than subprocess.
+pub fn should_use_embedded_ffi(config: &DasprConfig) -> Result<bool, SidechainError> {
+    match config.backend {
+        DasprBackend::Subprocess => Ok(false),
+        DasprBackend::EmbeddedFfi => {
+            if !is_embedded_ffi_compiled() {
+                return Err(SidechainError::DasprNotFound(
+                    "DasprBackend::EmbeddedFfi requested, but binary was built without embedded-daspr".to_string(),
+                ));
+            }
+            resolve_rotlib_path(config)?;
+            Ok(true)
+        }
+        DasprBackend::Auto => {
+            if config.daspr_bin.is_some() {
+                return Ok(false);
+            }
+            if is_embedded_ffi_compiled() && resolve_rotlib_path(config).is_ok() {
+                return Ok(true);
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// Verifies that either embedded `dASPR` FFI + rotlib OR external `dASPR` binary is available.
+pub fn resolve_daspr_available(config: &DasprConfig) -> Result<(), SidechainError> {
+    if should_use_embedded_ffi(config)? {
+        return Ok(());
+    }
+    resolve_daspr_binary(config).map(|_| ())
 }
 
 /// Resolves the `dASPR` executable path from config, `DASPR_BIN`, `PATH`, or `$HOME/dASPR/dASPR`.
@@ -163,10 +242,11 @@ fn run_daspr_raw(
         return Err(SidechainError::EmptyStructure);
     }
     let bin = resolve_daspr_binary(config)?;
+    let scratch = resolve_scratch_dir(config);
 
-    let in_guard = TempPathGuard::new("bhb_daspr_in", "pdb");
-    let seq_guard = TempPathGuard::new("bhb_daspr_seq", "fasta");
-    let out_guard = TempPathGuard::new("bhb_daspr_out", "pdb");
+    let in_guard = TempPathGuard::new_in(&scratch, "bhb_daspr_in", "pdb");
+    let seq_guard = TempPathGuard::new_in(&scratch, "bhb_daspr_seq", "fasta");
+    let out_guard = TempPathGuard::new_in(&scratch, "bhb_daspr_out", "pdb");
 
     fs::write(&in_guard.path, backbone_pdb)?;
     fs::write(&seq_guard.path, format!(">target\n{concatenated_seq}\n"))?;
@@ -338,12 +418,13 @@ pub fn reattach_caps_and_oxt(daspr_pdb: &str, chains: &[&Chain]) -> String {
     normalize_daspr_pdb(&raw_merged)
 }
 
-/// Packs side chains onto a monomeric backbone [`Chain`] for the given target [`Sequence`].
-pub fn pack_chain(
+/// Packs side chains onto a monomeric backbone [`Chain`] directly into a [`ScoredStructure`]
+/// (using zero-I/O in-process FFI when available, or subprocess fallback).
+pub fn pack_chain_to_structure(
     chain: &Chain,
     sequence: &Sequence,
     config: &DasprConfig,
-) -> Result<String, SidechainError> {
+) -> Result<ScoredStructure, SidechainError> {
     if chain.residues.len() != sequence.len() {
         return Err(SidechainError::ResidueCountMismatch {
             chain_id: chain.chain_id,
@@ -351,6 +432,49 @@ pub fn pack_chain(
             sequence_len: sequence.len(),
         });
     }
+    if should_use_embedded_ffi(config)? {
+        return pack_chains_in_memory(&[chain], std::slice::from_ref(sequence), config);
+    }
+    let pdb = pack_chain_subprocess(chain, sequence, config)?;
+    ScoredStructure::from_pdb_str(&pdb)
+        .map_err(|e| SidechainError::DasprFailed(format!("failed parsing dASPR output: {e}")))
+}
+
+/// Packs side chains onto all chains in a [`Bundle`] directly into a [`ScoredStructure`].
+pub fn pack_bundle_to_structure(
+    bundle: &Bundle,
+    sequences: &[Sequence],
+    config: &DasprConfig,
+) -> Result<ScoredStructure, SidechainError> {
+    if bundle.chains.len() != sequences.len() {
+        return Err(SidechainError::ChainCountMismatch {
+            chains: bundle.chains.len(),
+            sequences: sequences.len(),
+        });
+    }
+    for (chain, seq) in bundle.chains.iter().zip(sequences.iter()) {
+        if chain.residues.len() != seq.len() {
+            return Err(SidechainError::ResidueCountMismatch {
+                chain_id: chain.chain_id,
+                residues: chain.residues.len(),
+                sequence_len: seq.len(),
+            });
+        }
+    }
+    if should_use_embedded_ffi(config)? {
+        let chain_refs: Vec<&Chain> = bundle.chains.iter().collect();
+        return pack_chains_in_memory(&chain_refs, sequences, config);
+    }
+    let pdb = pack_bundle_subprocess(bundle, sequences, config)?;
+    ScoredStructure::from_pdb_str(&pdb)
+        .map_err(|e| SidechainError::DasprFailed(format!("failed parsing dASPR output: {e}")))
+}
+
+fn pack_chain_subprocess(
+    chain: &Chain,
+    sequence: &Sequence,
+    config: &DasprConfig,
+) -> Result<String, SidechainError> {
     let backbone_pdb = to_daspr_input_pdb(chain);
     match run_daspr_raw(&backbone_pdb, &sequence.to_daspr_string(), config) {
         Ok(raw) => Ok(reattach_caps_and_oxt(&raw, &[chain])),
@@ -367,6 +491,41 @@ pub fn pack_chain(
     }
 }
 
+fn pack_bundle_subprocess(
+    bundle: &Bundle,
+    sequences: &[Sequence],
+    config: &DasprConfig,
+) -> Result<String, SidechainError> {
+    let mut concatenated = String::new();
+    for seq in sequences {
+        concatenated.push_str(&seq.to_daspr_string());
+    }
+    let backbone_pdb = bundle_to_daspr_input_pdb(bundle);
+    let raw = run_daspr_raw(&backbone_pdb, &concatenated, config)?;
+    let chain_refs: Vec<&Chain> = bundle.chains.iter().collect();
+    Ok(reattach_caps_and_oxt(&raw, &chain_refs))
+}
+
+/// Packs side chains onto a monomeric backbone [`Chain`] for the given target [`Sequence`].
+pub fn pack_chain(
+    chain: &Chain,
+    sequence: &Sequence,
+    config: &DasprConfig,
+) -> Result<String, SidechainError> {
+    if chain.residues.len() != sequence.len() {
+        return Err(SidechainError::ResidueCountMismatch {
+            chain_id: chain.chain_id,
+            residues: chain.residues.len(),
+            sequence_len: sequence.len(),
+        });
+    }
+    if should_use_embedded_ffi(config)? {
+        let st = pack_chains_in_memory(&[chain], std::slice::from_ref(sequence), config)?;
+        return Ok(scored_structure_to_pdb_string(&st));
+    }
+    pack_chain_subprocess(chain, sequence, config)
+}
+
 /// Packs side chains onto all chains in a [`Bundle`] given one [`Sequence`] per chain.
 pub fn pack_bundle(
     bundle: &Bundle,
@@ -379,7 +538,6 @@ pub fn pack_bundle(
             sequences: sequences.len(),
         });
     }
-    let mut concatenated = String::new();
     for (chain, seq) in bundle.chains.iter().zip(sequences.iter()) {
         if chain.residues.len() != seq.len() {
             return Err(SidechainError::ResidueCountMismatch {
@@ -388,12 +546,13 @@ pub fn pack_bundle(
                 sequence_len: seq.len(),
             });
         }
-        concatenated.push_str(&seq.to_daspr_string());
     }
-    let backbone_pdb = bundle_to_daspr_input_pdb(bundle);
-    let raw = run_daspr_raw(&backbone_pdb, &concatenated, config)?;
-    let chain_refs: Vec<&Chain> = bundle.chains.iter().collect();
-    Ok(reattach_caps_and_oxt(&raw, &chain_refs))
+    if should_use_embedded_ffi(config)? {
+        let chain_refs: Vec<&Chain> = bundle.chains.iter().collect();
+        let st = pack_chains_in_memory(&chain_refs, sequences, config)?;
+        return Ok(scored_structure_to_pdb_string(&st));
+    }
+    pack_bundle_subprocess(bundle, sequences, config)
 }
 
 #[cfg(test)]
@@ -431,6 +590,8 @@ TER       2      ALA B   1
         let cfg = DasprConfig {
             daspr_bin: Some(PathBuf::from("/nonexistent/path/to/dASPR")),
             rotlib_path: None,
+            backend: DasprBackend::Subprocess,
+            scratch_dir: None,
         };
         let err = pack_chain(&bb, &seq, &cfg).unwrap_err();
         assert!(matches!(err, SidechainError::DasprNotFound(_)));

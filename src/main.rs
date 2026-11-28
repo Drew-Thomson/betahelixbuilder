@@ -1,21 +1,28 @@
 //! CLI entrypoint for generating and scoring monomeric and bundled beta-helix PDB structures.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command as ProcessCommand};
 
 use betahelixbuilder::{
-    AbcdefRoleMode, AbcdefWorkflowConfig, AnchorParity, BudeForceField, BundleEnergyReport,
-    BundleSpec, CCap, CanonicalResidue, Chirality, DasprConfig, DesignConfig, DesignConstraints,
-    EdgePattern, EnergyOptions, EnergyScore, FrameMode, Handedness, HelixParams,
-    HelixPlacementParams, HexOligomerTarget, HexamerWorkflowConfig, LumenMode, MonomerSpec, NCap,
-    OligomerState, OligomerWorkflowConfig, OptObjective, OptimizeSpec, Orientation,
-    PairSurrogateModel, ParamValue, ProbeConfig, RankBy, ScoredStructure, SeamComposition,
-    SeamPattern, SeamWidth, Sequence, Symmetry, TwistMode, build_beta_helix, build_bundle,
+    AbcdefOligomerEval, AbcdefRoleMode, AbcdefWorkflowConfig, AnchorParity, BudeForceField,
+    BundleEnergyReport, BundleSpec, CCap, CampaignManifest, CanonicalResidue, CheckpointStore,
+    Chirality, DasprBackend, DasprConfig, DesignCandidate, DesignConfig, DesignConstraints,
+    DiversityConfig, EdgePattern, EnergyOptions, EnergyScore, FrameMode, Handedness, HelixParams,
+    HelixPlacementParams, HexDeCheckpointRecord, HexOligomerEval, HexOligomerTarget,
+    HexamerWorkflowConfig, LumenMode, MembraneDeCheckpointRecord, MembraneInterfaceGrammar,
+    MembraneLumenGrammar, MembraneOligomerEval, MembraneOligomerTarget, MembraneParams,
+    MembraneWorkflowConfig, MonomerNegativeDesignConfig, MonomerSpec, NCap, OligomerState,
+    OligomerWorkflowConfig, OptObjective, OptimizeSpec, Orientation, PairSurrogateModel,
+    ParamValue, ProbeConfig, RankBy, ScoredStructure, SeamComposition, SeamPattern, SeamWidth,
+    Sequence, ShardSpec, Symmetry, TwistMode, build_beta_helix, build_bundle,
     bundle_target_sequences, bundle_to_pdb_string, design_abcdef_hexamers, design_hexamers,
-    design_oligomers, design_sequences, evaluate_bundle, interaction_energy, internal_energy,
-    optimize_bundle, pack_bundle, pack_chain, probe_pair_interactions, to_pdb_string,
+    design_membrane_oligomers, design_oligomers, design_sequences, evaluate_bundle,
+    interaction_energy, internal_energy, load_or_build_surrogate, optimize_bundle, pack_bundle,
+    pack_chain, probe_pair_interactions, run_monomer_campaign, select_diverse_top_n,
+    to_pdb_string,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -172,6 +179,72 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum, Default)]
+enum CliDasprBackend {
+    #[default]
+    Auto,
+    Ffi,
+    Subprocess,
+}
+
+impl From<CliDasprBackend> for DasprBackend {
+    fn from(b: CliDasprBackend) -> Self {
+        match b {
+            CliDasprBackend::Auto => Self::Auto,
+            CliDasprBackend::Ffi => Self::EmbeddedFfi,
+            CliDasprBackend::Subprocess => Self::Subprocess,
+        }
+    }
+}
+
+#[derive(Debug, Args, Clone, Default)]
+struct DasprCliArgs {
+    /// dASPR backend: `auto` (prefer embedded FFI), `ffi` (in-process C++), or `subprocess`.
+    #[arg(long, value_enum, default_value = "auto")]
+    daspr_backend: CliDasprBackend,
+
+    /// Path to dASPR binary (defaults to DASPR_BIN, PATH, or ~/dASPR/dASPR).
+    #[arg(long)]
+    daspr_bin: Option<PathBuf>,
+
+    /// Path to dASPR rotamer library (`dun2010_mirror.bin`).
+    #[arg(long)]
+    rotlib: Option<PathBuf>,
+
+    /// Scratch directory for external subprocess files (defaults to /dev/shm on Linux).
+    #[arg(long)]
+    scratch_dir: Option<PathBuf>,
+}
+
+impl DasprCliArgs {
+    fn into_daspr_config(self) -> DasprConfig {
+        DasprConfig {
+            daspr_bin: self.daspr_bin,
+            rotlib_path: self.rotlib,
+            backend: self.daspr_backend.into(),
+            scratch_dir: self.scratch_dir,
+        }
+    }
+}
+
+fn parse_shard_arg(raw: &str) -> Result<ShardSpec, String> {
+    let mut parts = raw.trim().split('/');
+    let idx = parts
+        .next()
+        .ok_or_else(|| format!("expected shard format k/M, got '{raw}'"))?
+        .parse::<usize>()
+        .map_err(|_| format!("invalid shard index in '{raw}'"))?;
+    let total = parts
+        .next()
+        .ok_or_else(|| format!("expected shard format k/M, got '{raw}'"))?
+        .parse::<usize>()
+        .map_err(|_| format!("invalid shard total in '{raw}'"))?;
+    if parts.next().is_some() {
+        return Err(format!("expected shard format k/M, got '{raw}'"));
+    }
+    ShardSpec::new(idx, total)
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Generate a single monomeric beta-helix PDB structure.
@@ -188,8 +261,14 @@ enum Command {
     DesignSeq(Box<DesignSeqArgs>),
     /// Design water-soluble seam-bearing beta-helices and assess oligomerization via multi-state DE.
     DesignOligomers(Box<DesignOligomersArgs>),
-    /// Design two-interface (AB >> AA/BB) asymmetric parallel hexamers (C6) and scale across pools.
+    /// Design two-interface (AB >> AA/BB) asymmetric parallel oligomers (C5-C7) and scale across pools.
     DesignHexamers(Box<DesignHexamersArgs>),
+    /// Design single-pass transmembrane (38-48 res) beta-helical oligomers (C4-C7) in implicit bilayer.
+    DesignMembrane(Box<DesignMembraneArgs>),
+    /// High-throughput cloud/local campaign runner with sharding, diversity clustering, and checkpointing.
+    Campaign(Box<CampaignArgs>),
+    /// Merge completed sharded JSONL checkpoints into global top-N diverse candidates, FASTA, and PDBs.
+    MergeShards(MergeShardsArgs),
 }
 
 #[derive(Debug, Args, Default)]
@@ -282,13 +361,8 @@ struct MonomerArgs {
     #[arg(long)]
     pack: bool,
 
-    /// Path to dASPR binary (defaults to DASPR_BIN, PATH, or ~/dASPR/dASPR).
-    #[arg(long)]
-    daspr_bin: Option<PathBuf>,
-
-    /// Path to dASPR rotamer library (`dun2010_mirror.bin`).
-    #[arg(long)]
-    rotlib: Option<PathBuf>,
+    #[command(flatten)]
+    daspr: DasprCliArgs,
 
     #[command(flatten)]
     energy: EnergyFlags,
@@ -352,13 +426,8 @@ struct BundleArgs {
     #[arg(long)]
     pack: bool,
 
-    /// Path to dASPR binary (defaults to DASPR_BIN, PATH, or ~/dASPR/dASPR).
-    #[arg(long)]
-    daspr_bin: Option<PathBuf>,
-
-    /// Path to dASPR rotamer library (`dun2010_mirror.bin`).
-    #[arg(long)]
-    rotlib: Option<PathBuf>,
+    #[command(flatten)]
+    daspr: DasprCliArgs,
 
     #[command(flatten)]
     energy: EnergyFlags,
@@ -470,13 +539,8 @@ struct OptimizeArgs {
     #[arg(long)]
     threads: Option<usize>,
 
-    /// Path to dASPR binary (defaults to DASPR_BIN, PATH, or ~/dASPR/dASPR).
-    #[arg(long)]
-    daspr_bin: Option<PathBuf>,
-
-    /// Path to dASPR rotamer library (`dun2010_mirror.bin`).
-    #[arg(long)]
-    rotlib: Option<PathBuf>,
+    #[command(flatten)]
+    daspr: DasprCliArgs,
 
     /// Override BUDE force-field JSON path.
     #[arg(long)]
@@ -557,13 +621,8 @@ struct ProbePairsArgs {
     #[arg(long)]
     threads: Option<usize>,
 
-    /// Path to dASPR binary (defaults to DASPR_BIN, PATH, or ~/dASPR/dASPR).
-    #[arg(long)]
-    daspr_bin: Option<PathBuf>,
-
-    /// Path to dASPR rotamer library (`dun2010_mirror.bin`).
-    #[arg(long)]
-    rotlib: Option<PathBuf>,
+    #[command(flatten)]
+    daspr: DasprCliArgs,
 
     /// Override BUDE force-field JSON path.
     #[arg(long)]
@@ -712,17 +771,32 @@ struct DesignSeqArgs {
     #[arg(long, default_value_t = 42)]
     seed: u64,
 
+    /// Screen top monomers against C2/D1 homodimerization (`--check-monomer-specificity`).
+    #[arg(long)]
+    check_monomer_specificity: bool,
+
+    /// Maximum stereochemical sequence identity during top-K diversity pruning (default 0.85).
+    #[arg(long, default_value_t = 0.85)]
+    max_seq_identity: f64,
+
+    /// Checkpoint directory for JSONL campaign recovery.
+    #[arg(long)]
+    checkpoint_dir: Option<PathBuf>,
+
+    /// Resume from existing JSONL checkpoints.
+    #[arg(long)]
+    resume: bool,
+
+    /// Work shard specification `k/M`.
+    #[arg(long)]
+    shard: Option<String>,
+
     /// Parallel rayon worker threads.
     #[arg(long)]
     threads: Option<usize>,
 
-    /// Path to dASPR binary (defaults to DASPR_BIN, PATH, or ~/dASPR/dASPR).
-    #[arg(long)]
-    daspr_bin: Option<PathBuf>,
-
-    /// Path to dASPR rotamer library (`dun2010_mirror.bin`).
-    #[arg(long)]
-    rotlib: Option<PathBuf>,
+    #[command(flatten)]
+    daspr: DasprCliArgs,
 
     /// Override BUDE force-field JSON path.
     #[arg(long)]
@@ -843,13 +917,8 @@ struct DesignOligomersArgs {
     #[arg(long)]
     threads: Option<usize>,
 
-    /// Path to dASPR binary (defaults to DASPR_BIN, PATH, or ~/dASPR/dASPR).
-    #[arg(long)]
-    daspr_bin: Option<PathBuf>,
-
-    /// Path to dASPR rotamer library (`dun2010_mirror.bin`).
-    #[arg(long)]
-    rotlib: Option<PathBuf>,
+    #[command(flatten)]
+    daspr: DasprCliArgs,
 
     /// Override BUDE force-field JSON path.
     #[arg(long)]
@@ -882,6 +951,8 @@ enum CliAbcdefRoleMode {
     SmallAd,
     /// Legacy aliphatic `(I/L/V)` at `a, d`; mixed aromatics + uncharged polar at `b, c`.
     AliphaticAd,
+    /// Pooled exploration combining both `SmallAdSplitBc` and `AliphaticAdClassic`.
+    Both,
 }
 
 #[derive(Debug, Args)]
@@ -890,7 +961,7 @@ struct DesignHexamersArgs {
     #[arg(long, value_enum, default_value = "abcdef")]
     register: CliHexRegister,
 
-    /// Register role grammar for `--register abcdef` (`small-ad` default or `aliphatic-ad`).
+    /// Register role grammar for `--register abcdef` (`small-ad`, `aliphatic-ad`, or `both`).
     #[arg(long, value_enum, default_value = "small-ad")]
     role_mode: CliAbcdefRoleMode,
 
@@ -905,6 +976,10 @@ struct DesignHexamersArgs {
     /// Minimum parallel chain count for high-oligomer targets (`5` = strictly `> tetramer`).
     #[arg(long, default_value_t = 5)]
     min_target_chains: usize,
+
+    /// Maximum parallel chain count for pooled high-oligomer targets (`7` = up to heptamer `C7`).
+    #[arg(long, default_value_t = 7)]
+    max_target_chains: usize,
     /// Precomputed `probe-pairs` CSV file to build Stage-1 surrogate without re-running `probe-pairs`.
     #[arg(long)]
     pair_csv: Option<PathBuf>,
@@ -997,9 +1072,29 @@ struct DesignHexamersArgs {
     #[arg(long, default_value_t = 12)]
     de_gens: usize,
 
+    /// Optional DE early-stopping generation patience.
+    #[arg(long)]
+    early_stop_patience: Option<usize>,
+
+    /// Maximum stereochemical sequence identity allowed during diverse Stage 3B selection (default 0.85).
+    #[arg(long, default_value_t = 0.85)]
+    max_seq_identity: f64,
+
     /// Per-chain tail energy drop threshold flagging `still_minimizing` (default 0.25).
     #[arg(long, default_value_t = 0.25)]
     tail_drop_tol: f64,
+
+    /// Checkpoint directory for JSONL campaign recovery.
+    #[arg(long)]
+    checkpoint_dir: Option<PathBuf>,
+
+    /// Resume from existing JSONL checkpoints.
+    #[arg(long)]
+    resume: bool,
+
+    /// Work shard specification `k/M`.
+    #[arg(long)]
+    shard: Option<String>,
 
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
@@ -1009,13 +1104,8 @@ struct DesignHexamersArgs {
     #[arg(long)]
     threads: Option<usize>,
 
-    /// Path to dASPR binary (defaults to DASPR_BIN, PATH, or ~/dASPR/dASPR).
-    #[arg(long)]
-    daspr_bin: Option<PathBuf>,
-
-    /// Path to dASPR rotamer library (`dun2010_mirror.bin`).
-    #[arg(long)]
-    rotlib: Option<PathBuf>,
+    #[command(flatten)]
+    daspr: DasprCliArgs,
 
     /// Override BUDE force-field JSON path.
     #[arg(long)]
@@ -1032,6 +1122,252 @@ struct DesignHexamersArgs {
     /// Generate `hexamer_landscape.png` heatmap and pore/selectivity plot in `--output-dir`.
     #[arg(long)]
     plot: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliCampaignGoal {
+    /// Goal (i): water-soluble monomeric right-handed beta-helices (~30 res).
+    Monomer,
+    /// Goal (ii): water-soluble higher-order oligomers (C5-C7).
+    WaterOligomer,
+    /// Goal (iii): transmembrane single-pass oligomers (38-48 res, C4-C7).
+    MembraneOligomer,
+}
+
+impl CliCampaignGoal {
+    fn slug(self) -> &'static str {
+        match self {
+            Self::Monomer => "monomer",
+            Self::WaterOligomer => "water_oligomer",
+            Self::MembraneOligomer => "membrane_oligomer",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct DesignMembraneArgs {
+    /// Precomputed `probe-pairs` CSV file to build Stage-1 surrogate without re-running `probe-pairs`.
+    #[arg(long)]
+    pair_csv: Option<PathBuf>,
+
+    /// Handedness under which `--pair-csv` was recorded (default: right).
+    #[arg(long, value_enum, default_value = "right")]
+    pair_handedness: CliHandedness,
+
+    /// Optional YAML monomer configuration supplying target `HelixParams`.
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    /// Target backbone parameter preset.
+    #[arg(long, value_enum)]
+    preset: Option<Preset>,
+
+    /// Transmembrane peptide length (38-48; default 42).
+    #[arg(long, default_value_t = 42)]
+    length: usize,
+
+    /// Minimum target parallel cyclic stoichiometry (default `4` for C4-C7).
+    #[arg(long, default_value_t = 4)]
+    target_min_n: usize,
+
+    /// Maximum target parallel cyclic stoichiometry (default `7` for C4-C7).
+    #[arg(long, default_value_t = 7)]
+    target_max_n: usize,
+
+    /// Disable N-terminal acetyl cap (`Ac-`).
+    #[arg(long)]
+    no_n_cap: bool,
+
+    /// Disable C-terminal primary amide cap (`-NH2`).
+    #[arg(long)]
+    no_c_cap: bool,
+
+    /// Comma-separated transmembrane oligomer states (`C2..C8,D2,D3`).
+    #[arg(long, default_value = "C2,C3,C4,C5,C6,C7,C8,D2,D3")]
+    states: String,
+
+    /// Comma-separated interface packing grammars (`steric-zipper,polar-hbond`).
+    #[arg(long, default_value = "steric-zipper,polar-hbond")]
+    interface_grammars: String,
+
+    /// Comma-separated central pore lumen grammars (`neutral-pore,ion-selectivity`).
+    #[arg(long, default_value = "neutral-pore,ion-selectivity")]
+    lumen_grammars: String,
+
+    /// Minimum right-handed monomer gap `E_left - E_right` (default 5.0).
+    #[arg(long, default_value_t = 5.0)]
+    min_hand_gap: f64,
+
+    /// Maximum bilayer insertion free energy dG_insert (kcal/mol, default -5.0).
+    #[arg(long, default_value_t = -5.0, allow_hyphen_values = true)]
+    max_dg_insert: f64,
+
+    /// Minimum transmembrane pore diameter (Å, default 3.5).
+    #[arg(long, default_value_t = 3.5)]
+    min_pore_diameter: f64,
+
+    #[arg(long, default_value_t = 8)]
+    sa_restarts: usize,
+
+    #[arg(long, default_value_t = 2000)]
+    sa_steps: usize,
+
+    #[arg(long, default_value_t = 20)]
+    coarse_pool: usize,
+
+    #[arg(long, default_value_t = 8)]
+    top_de: usize,
+
+    #[arg(long, default_value_t = 16)]
+    de_pop: usize,
+
+    #[arg(long, default_value_t = 10)]
+    de_gens: usize,
+
+    #[arg(long)]
+    early_stop_patience: Option<usize>,
+
+    #[arg(long, default_value_t = 0.85)]
+    max_seq_identity: f64,
+
+    #[arg(long)]
+    checkpoint_dir: Option<PathBuf>,
+
+    #[arg(long)]
+    resume: bool,
+
+    #[arg(long)]
+    shard: Option<String>,
+
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+
+    #[arg(long)]
+    threads: Option<usize>,
+
+    #[command(flatten)]
+    daspr: DasprCliArgs,
+
+    #[arg(long)]
+    force_field: Option<PathBuf>,
+
+    #[arg(long)]
+    legacy_electrostatics: bool,
+
+    #[arg(short, long, default_value = "membrane_workflow_out")]
+    output_dir: PathBuf,
+
+    #[arg(long)]
+    plot: bool,
+}
+
+#[derive(Debug, Args)]
+struct CampaignArgs {
+    /// Experimental design campaign goal.
+    #[arg(long, value_enum)]
+    goal: CliCampaignGoal,
+
+    /// Target number of diverse experimental candidates to select (default 100).
+    #[arg(long, default_value_t = 100)]
+    target_candidates: usize,
+
+    /// Output directory for `top{N}_candidates.csv`, `top{N}_order.fasta`, `pdbs/`, and `manifest.json`.
+    #[arg(short, long, default_value = "campaign_out")]
+    out_dir: PathBuf,
+
+    /// Resumable checkpoint directory (defaults to `<out-dir>/checkpoints`).
+    #[arg(long)]
+    checkpoint_dir: Option<PathBuf>,
+
+    /// Skip already-checkpointed tasks on resume.
+    #[arg(long)]
+    resume: bool,
+
+    /// Work shard specification `k/M`.
+    #[arg(long)]
+    shard: Option<String>,
+
+    /// Maximum stereochemical sequence identity during top-N diversity clustering (default 0.85).
+    #[arg(long, default_value_t = 0.85)]
+    max_seq_identity: f64,
+
+    /// Sequence length (defaults to 30 for monomer/water-oligomer, 42 for membrane-oligomer).
+    #[arg(long)]
+    length: Option<usize>,
+
+    #[arg(long)]
+    pair_csv: Option<PathBuf>,
+
+    #[arg(long, value_enum, default_value = "right")]
+    pair_handedness: CliHandedness,
+
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    #[arg(long, value_enum)]
+    preset: Option<Preset>,
+
+    #[arg(long)]
+    sa_restarts: Option<usize>,
+
+    #[arg(long)]
+    sa_steps: Option<usize>,
+
+    #[arg(long)]
+    coarse_pool: Option<usize>,
+
+    #[arg(long)]
+    top_de: Option<usize>,
+
+    #[arg(long)]
+    de_pop: Option<usize>,
+
+    #[arg(long)]
+    de_gens: Option<usize>,
+
+    #[arg(long)]
+    early_stop_patience: Option<usize>,
+
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+
+    #[arg(long)]
+    threads: Option<usize>,
+
+    #[command(flatten)]
+    daspr: DasprCliArgs,
+
+    #[arg(long)]
+    force_field: Option<PathBuf>,
+
+    #[arg(long)]
+    legacy_electrostatics: bool,
+
+    #[arg(long)]
+    plot: bool,
+}
+
+#[derive(Debug, Args)]
+struct MergeShardsArgs {
+    /// Campaign goal whose checkpoint shards to merge.
+    #[arg(long, value_enum)]
+    goal: CliCampaignGoal,
+
+    /// Checkpoint directory containing `*.jsonl` shard files.
+    #[arg(long)]
+    checkpoint_dir: PathBuf,
+
+    /// Output directory for merged `top{N}_candidates.csv`, `top{N}_order.fasta`, and `pdbs/`.
+    #[arg(short, long, default_value = "merged_out")]
+    out_dir: PathBuf,
+
+    /// Target diverse candidate count (default 100).
+    #[arg(long, default_value_t = 100)]
+    target_candidates: usize,
+
+    /// Maximum stereochemical sequence identity (default 0.85).
+    #[arg(long, default_value_t = 0.85)]
+    max_seq_identity: f64,
 }
 
 fn default_sequence(preset: Preset) -> &'static str {
@@ -1168,10 +1504,7 @@ fn run_monomer(args: MonomerArgs) -> Result<(), Box<dyn std::error::Error>> {
     let backbone_seq = target_seq.as_poly_ala(spec.keep_gly || spec.pack);
     let chain = build_beta_helix(&backbone_seq, &spec.params, spec.chain_id)?;
     let pdb_text = if spec.pack {
-        let daspr_cfg = DasprConfig {
-            daspr_bin: args.daspr_bin,
-            rotlib_path: args.rotlib,
-        };
+        let daspr_cfg = args.daspr.into_daspr_config();
         pack_chain(&chain, &target_seq, &daspr_cfg)?
     } else {
         to_pdb_string(&chain)
@@ -1248,10 +1581,7 @@ fn run_bundle(args: BundleArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let bundle = build_bundle(&spec)?;
     let pdb_text = if spec.pack {
-        let daspr_cfg = DasprConfig {
-            daspr_bin: args.daspr_bin,
-            rotlib_path: args.rotlib,
-        };
+        let daspr_cfg = args.daspr.into_daspr_config();
         let target_seqs = bundle_target_sequences(&spec)?;
         pack_bundle(&bundle, &target_seqs, &daspr_cfg)?
     } else {
@@ -1412,10 +1742,7 @@ fn run_optimize(args: Box<OptimizeArgs>) -> Result<(), Box<dyn std::error::Error
         no_neighbour_backbone: true,
         legacy_unassigned_electrostatic_type: args.legacy_electrostatics,
     };
-    let daspr_cfg = DasprConfig {
-        daspr_bin: args.daspr_bin,
-        rotlib_path: args.rotlib,
-    };
+    let daspr_cfg = args.daspr.into_daspr_config();
 
     let result = optimize_bundle(&spec, &ff, &energy_opts, &daspr_cfg)?;
     fs::write(&args.output, &result.best_pdb)?;
@@ -1524,10 +1851,7 @@ fn run_probe_pairs(args: ProbePairsArgs) -> Result<(), Box<dyn std::error::Error
         no_neighbour_backbone: true,
         legacy_unassigned_electrostatic_type: args.legacy_electrostatics,
     };
-    let daspr_cfg = DasprConfig {
-        daspr_bin: args.daspr_bin,
-        rotlib_path: args.rotlib,
-    };
+    let daspr_cfg = args.daspr.into_daspr_config();
 
     let report = probe_pair_interactions(&cfg, &ff, &energy_opts, &daspr_cfg)?;
     if let Some(parent) = args.output.parent()
@@ -1633,6 +1957,15 @@ fn run_design_seq(args: DesignSeqArgs) -> Result<(), Box<dyn std::error::Error>>
         refine_top_n: args.refine_top_n,
         seed: args.seed,
         threads: args.threads,
+        negative_design: MonomerNegativeDesignConfig {
+            check_monomer_specificity: args.check_monomer_specificity,
+            checkpoint_dir: args.checkpoint_dir.clone(),
+            resume: args.resume,
+            shard: args.shard.as_deref().map(parse_shard_arg).transpose()?,
+            max_seq_identity: args.max_seq_identity,
+            ..MonomerNegativeDesignConfig::default()
+        },
+        ..DesignConfig::default()
     };
 
     let ff = match &args.force_field {
@@ -1644,10 +1977,7 @@ fn run_design_seq(args: DesignSeqArgs) -> Result<(), Box<dyn std::error::Error>>
         no_neighbour_backbone: true,
         legacy_unassigned_electrostatic_type: args.legacy_electrostatics,
     };
-    let daspr_cfg = DasprConfig {
-        daspr_bin: args.daspr_bin,
-        rotlib_path: args.rotlib,
-    };
+    let daspr_cfg = args.daspr.into_daspr_config();
 
     let surrogate = match &args.pair_csv {
         Some(path) => Some(PairSurrogateModel::from_csv(path, args.pair_handedness.into())?),
@@ -1783,10 +2113,7 @@ fn run_design_oligomers(args: DesignOligomersArgs) -> Result<(), Box<dyn std::er
         no_neighbour_backbone: true,
         legacy_unassigned_electrostatic_type: args.legacy_electrostatics,
     };
-    let daspr_cfg = DasprConfig {
-        daspr_bin: args.daspr_bin,
-        rotlib_path: args.rotlib,
-    };
+    let daspr_cfg = args.daspr.into_daspr_config();
     let surrogate = match &args.pair_csv {
         Some(path) => Some(PairSurrogateModel::from_csv(path, args.pair_handedness.into())?),
         None => None,
@@ -1849,10 +2176,8 @@ fn run_design_hexamers(args: DesignHexamersArgs) -> Result<(), Box<dyn std::erro
         no_neighbour_backbone: true,
         legacy_unassigned_electrostatic_type: args.legacy_electrostatics,
     };
-    let daspr_cfg = DasprConfig {
-        daspr_bin: args.daspr_bin,
-        rotlib_path: args.rotlib,
-    };
+    let shard_spec = args.shard.as_deref().map(parse_shard_arg).transpose()?;
+    let daspr_cfg = args.daspr.into_daspr_config();
     let surrogate = match &args.pair_csv {
         Some(path) => Some(PairSurrogateModel::from_csv(path, args.pair_handedness.into())?),
         None => None,
@@ -1876,6 +2201,7 @@ fn run_design_hexamers(args: DesignHexamersArgs) -> Result<(), Box<dyn std::erro
             let role_mode = match args.role_mode {
                 CliAbcdefRoleMode::SmallAd => AbcdefRoleMode::SmallAdSplitBc,
                 CliAbcdefRoleMode::AliphaticAd => AbcdefRoleMode::AliphaticAdClassic,
+                CliAbcdefRoleMode::Both => AbcdefRoleMode::Both,
             };
             let abc_cfg = AbcdefWorkflowConfig {
                 length: args.length,
@@ -1886,6 +2212,7 @@ fn run_design_hexamers(args: DesignHexamersArgs) -> Result<(), Box<dyn std::erro
                 min_aromatics: args.min_aromatics,
                 max_aromatics: args.max_aromatics,
                 min_target_chains: args.min_target_chains,
+                max_target_chains: args.max_target_chains,
                 exclude_arg: args.exclude_arg,
                 monomer_specificity_weight: 0.45,
                 sa_restarts: args.sa_restarts,
@@ -1900,7 +2227,12 @@ fn run_design_hexamers(args: DesignHexamersArgs) -> Result<(), Box<dyn std::erro
                 states: abc_states,
                 de_pop_size: args.de_pop,
                 de_generations: args.de_gens,
+                early_stop_patience: args.early_stop_patience,
+                max_seq_identity: args.max_seq_identity,
                 tail_drop_tol_per_chain: args.tail_drop_tol,
+                checkpoint_dir: args.checkpoint_dir.clone(),
+                resume: args.resume,
+                shard: shard_spec,
                 seed: args.seed,
                 threads: args.threads,
                 ..AbcdefWorkflowConfig::default()
@@ -1930,6 +2262,8 @@ fn run_design_hexamers(args: DesignHexamersArgs) -> Result<(), Box<dyn std::erro
                 c_cap: if args.no_c_cap { CCap::Hydroxyl } else { CCap::Amide },
                 target_params,
                 target_oligomer_n: args.target_n,
+                target_min_n: args.min_target_chains,
+                target_max_n: args.max_target_chains,
                 seam_patterns,
                 lumen_modes,
                 exclude_arg: args.exclude_arg,
@@ -1941,7 +2275,12 @@ fn run_design_hexamers(args: DesignHexamersArgs) -> Result<(), Box<dyn std::erro
                 states,
                 de_pop_size: args.de_pop,
                 de_generations: args.de_gens,
+                early_stop_patience: args.early_stop_patience,
+                max_seq_identity: args.max_seq_identity,
                 tail_drop_tol_per_chain: args.tail_drop_tol,
+                checkpoint_dir: args.checkpoint_dir.clone(),
+                resume: args.resume,
+                shard: shard_spec,
                 seed: args.seed,
                 threads: args.threads,
                 ..HexamerWorkflowConfig::default()
@@ -1986,6 +2325,794 @@ fn run_design_hexamers(args: DesignHexamersArgs) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+fn parse_membrane_interface_grammars(
+    raw: &str,
+) -> Result<Vec<MembraneInterfaceGrammar>, Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match tok.to_ascii_lowercase().as_str() {
+            "steric-zipper" | "steric_zipper" => out.push(MembraneInterfaceGrammar::StericSmallZipper),
+            "polar-hbond" | "polar_hbond" => out.push(MembraneInterfaceGrammar::PolarHBondZipper),
+            other => return Err(format!("unknown membrane interface grammar '{other}'").into()),
+        }
+    }
+    Ok(out)
+}
+
+fn parse_membrane_lumen_grammars(
+    raw: &str,
+) -> Result<Vec<MembraneLumenGrammar>, Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match tok.to_ascii_lowercase().as_str() {
+            "neutral-pore" | "neutral_pore" => out.push(MembraneLumenGrammar::NeutralPolarPore),
+            "ion-selectivity" | "ion_selectivity" => {
+                out.push(MembraneLumenGrammar::IonSelectivityPore)
+            }
+            other => return Err(format!("unknown membrane lumen grammar '{other}'").into()),
+        }
+    }
+    Ok(out)
+}
+
+fn write_membrane_report_files(
+    out_dir: &Path,
+    report: &betahelixbuilder::MembraneWorkflowReport,
+) -> Result<(PathBuf, PathBuf, PathBuf), Box<dyn std::error::Error>> {
+    fs::create_dir_all(out_dir)?;
+    let mono_csv = out_dir.join("membrane_monomers.csv");
+    let coarse_csv = out_dir.join("membrane_coarse.csv");
+    let oligo_csv = out_dir.join("membrane_oligomers.csv");
+    let pdb_dir = out_dir.join("pdbs");
+    fs::create_dir_all(&pdb_dir)?;
+
+    let mut m_buf = String::from(
+        "candidate_id,sequence_with_caps,sequence_core,interface_grammar,lumen_grammar,net_charge,surr_target_de,surr_hand_gap,e_3d_right,e_3d_left_decoy,e_3d_hand_gap,passed_hand_gate,promoted_to_de,best_oligomer_state,best_assoc_per_chain,target_assoc_per_chain,target_vs_competitors_gap,target_dg_insert,target_pore_diameter_a,passed_membrane_gates\n",
+    );
+    for m in &report.monomers {
+        m_buf.push_str(&format!(
+            "{},{},{},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{}\n",
+            m.candidate_id,
+            m.sequence_with_caps,
+            m.sequence_core,
+            m.interface_grammar.label(),
+            m.lumen_grammar.label(),
+            m.net_charge,
+            m.surr_target_de,
+            m.surr_hand_gap,
+            m.e_3d_right,
+            m.e_3d_left_decoy,
+            m.e_3d_hand_gap,
+            m.passed_hand_gate,
+            m.promoted_to_de,
+            m.best_oligomer_state,
+            m.best_assoc_per_chain,
+            m.target_assoc_per_chain,
+            m.target_vs_competitors_gap,
+            m.target_dg_insert,
+            m.target_pore_diameter_a,
+            m.passed_membrane_gates,
+        ));
+    }
+    fs::write(&mono_csv, m_buf)?;
+
+    let mut c_buf = String::from(
+        "candidate_id,sequence_with_caps,interface_grammar,lumen_grammar,state_label,num_chains,coarse_best_radius,coarse_best_pitch,coarse_best_phi_deg,coarse_e_total_membrane,coarse_de_assoc_per_chain,coarse_dg_insert\n",
+    );
+    for c in &report.coarse_evaluations {
+        c_buf.push_str(&format!(
+            "{},{},{},{},{},{},{:.3},{:.2},{:.2},{:.4},{:.4},{:.4}\n",
+            c.candidate_id,
+            c.sequence_with_caps,
+            c.interface_grammar.label(),
+            c.lumen_grammar.label(),
+            c.state_label,
+            c.num_chains,
+            c.coarse_best_radius,
+            c.coarse_best_pitch,
+            c.coarse_best_phi_deg,
+            c.coarse_e_total_membrane,
+            c.coarse_de_assoc_per_chain,
+            c.coarse_dg_insert,
+        ));
+    }
+    fs::write(&coarse_csv, c_buf)?;
+
+    let mut o_buf = String::from(
+        "candidate_id,sequence_with_caps,interface_grammar,lumen_grammar,state_label,num_chains,is_parallel,opt_radius,opt_pitch,opt_phi_c_alpha_deg,opt_z_offset,min_interchain_ca_dist,e_bundle_bude_internal,dg_membrane_solvation,dg_insertion_est,e_total_membrane,de_assoc_per_chain,buried_interface_sasa_per_chain,lipid_exposed_sasa_per_chain,lumen_exposed_sasa_per_chain,min_pore_diameter_a,mean_pore_diameter_a,still_minimizing,boundary_hits\n",
+    );
+    for ev in &report.de_evaluations {
+        o_buf.push_str(&format!(
+            "{},{},{},{},{},{},{},{:.3},{:.2},{:.2},{:.2},{:.3},{:.4},{:.4},{:.4},{:.4},{:.4},{:.2},{:.2},{:.2},{:.3},{:.3},{},{}\n",
+            ev.candidate_id,
+            ev.sequence_with_caps,
+            ev.interface_grammar.label(),
+            ev.lumen_grammar.label(),
+            ev.state_label,
+            ev.num_chains,
+            ev.is_parallel,
+            ev.opt_radius,
+            ev.opt_pitch,
+            ev.opt_phi_c_alpha_deg,
+            ev.opt_z_offset,
+            ev.min_interchain_ca_dist,
+            ev.e_bundle_bude_internal,
+            ev.dg_membrane_solvation,
+            ev.dg_insertion_est,
+            ev.e_total_membrane,
+            ev.de_assoc_per_chain,
+            ev.buried_interface_sasa_per_chain,
+            ev.lipid_exposed_sasa_per_chain,
+            ev.lumen_exposed_sasa_per_chain,
+            ev.min_pore_diameter_a,
+            ev.mean_pore_diameter_a,
+            ev.still_minimizing,
+            ev.boundary_hits,
+        ));
+        let p = pdb_dir.join(format!("mem_cand_{:02}_{}.pdb", ev.candidate_id, ev.state_label));
+        fs::write(p, &ev.best_pdb)?;
+    }
+    fs::write(&oligo_csv, o_buf)?;
+    Ok((mono_csv, coarse_csv, oligo_csv))
+}
+
+fn run_design_membrane(args: DesignMembraneArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let target_params = resolve_target_helix_params(args.config.as_ref(), args.preset)?;
+    let mut states = Vec::new();
+    for tok in args.states.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        states.push(MembraneOligomerTarget::parse(tok)?);
+    }
+    let interface_grammars = parse_membrane_interface_grammars(&args.interface_grammars)?;
+    let lumen_grammars = parse_membrane_lumen_grammars(&args.lumen_grammars)?;
+    let shard_spec = args.shard.as_deref().map(parse_shard_arg).transpose()?;
+
+    let cfg = MembraneWorkflowConfig {
+        length: args.length,
+        n_cap: if args.no_n_cap { NCap::None } else { NCap::Acetyl },
+        c_cap: if args.no_c_cap { CCap::Hydroxyl } else { CCap::Amide },
+        target_params,
+        target_min_n: args.target_min_n,
+        target_max_n: args.target_max_n,
+        interface_grammars,
+        lumen_grammars,
+        membrane_params: MembraneParams::default(),
+        min_monomer_hand_gap: args.min_hand_gap,
+        max_dg_insert: args.max_dg_insert,
+        min_pore_diameter_a: args.min_pore_diameter,
+        sa_restarts_per_class: args.sa_restarts,
+        sa_steps: args.sa_steps,
+        coarse_pool_size: args.coarse_pool,
+        top_de: args.top_de,
+        states,
+        de_pop_size: args.de_pop,
+        de_generations: args.de_gens,
+        early_stop_patience: args.early_stop_patience,
+        max_seq_identity: args.max_seq_identity,
+        checkpoint_dir: args.checkpoint_dir,
+        resume: args.resume,
+        shard: shard_spec,
+        seed: args.seed,
+        threads: args.threads,
+        ..MembraneWorkflowConfig::default()
+    };
+
+    let ff = match &args.force_field {
+        Some(p) => BudeForceField::from_file(p)?,
+        None => BudeForceField::load_default()?,
+    };
+    let energy_opts = EnergyOptions {
+        include_interactions: false,
+        no_neighbour_backbone: true,
+        legacy_unassigned_electrostatic_type: args.legacy_electrostatics,
+    };
+    let daspr_cfg = args.daspr.into_daspr_config();
+    let surrogate = match &args.pair_csv {
+        Some(path) => Some(PairSurrogateModel::from_csv(path, args.pair_handedness.into())?),
+        None => None,
+    };
+
+    let report = design_membrane_oligomers(&cfg, surrogate.as_ref(), &ff, &energy_opts, &daspr_cfg)?;
+    let (mono_csv, _, oligo_csv) = write_membrane_report_files(&args.output_dir, &report)?;
+    fs::write(
+        args.output_dir.join("membrane_report.json"),
+        serde_json::to_string_pretty(&report)?,
+    )?;
+    print!("{}", report.format_summary());
+
+    if args.plot {
+        let script = find_repo_script("plot_membrane_landscape.py").ok_or(
+            "could not locate scripts/plot_membrane_landscape.py relative to cwd or CARGO_MANIFEST_DIR",
+        )?;
+        let plot_path = args.output_dir.join("membrane_landscape.png");
+        let status = ProcessCommand::new("python3")
+            .arg(&script)
+            .arg(&mono_csv)
+            .arg(&oligo_csv)
+            .arg("--output")
+            .arg(&plot_path)
+            .status()?;
+        if !status.success() {
+            return Err(format!("membrane landscape script exited with {status}").into());
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct ExportedCandidate {
+    goal: String,
+    subclass: String,
+    sequence_with_caps: String,
+    sequence_core: String,
+    best_state: String,
+    num_chains: usize,
+    score_primary: f64,
+    hand_gap: f64,
+    selectivity_gap: f64,
+    dg_insert: f64,
+    pore_diameter_a: f64,
+    hydro_sasa_per_chain: f64,
+    passed_gates: bool,
+    iface_key: String,
+    pdb_text: String,
+}
+
+fn strip_caps(seq_with_caps: &str) -> String {
+    seq_with_caps
+        .strip_prefix("Ac-")
+        .unwrap_or(seq_with_caps)
+        .strip_suffix("-NH2")
+        .unwrap_or(seq_with_caps)
+        .to_string()
+}
+
+fn export_top_candidates(
+    out_dir: &Path,
+    target_n: usize,
+    max_seq_identity: f64,
+    mut pool: Vec<ExportedCandidate>,
+) -> Result<Vec<ExportedCandidate>, Box<dyn std::error::Error>> {
+    fs::create_dir_all(out_dir)?;
+    let pdb_dir = out_dir.join("pdbs");
+    fs::create_dir_all(&pdb_dir)?;
+
+    pool.sort_by(|a, b| {
+        b.passed_gates
+            .cmp(&a.passed_gates)
+            .then_with(|| a.score_primary.total_cmp(&b.score_primary))
+            .then_with(|| b.selectivity_gap.total_cmp(&a.selectivity_gap))
+            .then_with(|| a.sequence_with_caps.cmp(&b.sequence_with_caps))
+    });
+
+    let div_cfg = DiversityConfig {
+        max_seq_identity,
+        require_distinct_interface: true,
+        min_per_stratum: 1,
+    };
+    let diverse = select_diverse_top_n(
+        pool.clone(),
+        target_n,
+        &div_cfg,
+        |c| c.sequence_with_caps.as_str(),
+        |c| c.iface_key.clone(),
+        |c| c.subclass.clone(),
+    );
+    let mut selected = diverse;
+    if selected.len() < target_n {
+        let relax_cfg = DiversityConfig {
+            max_seq_identity,
+            require_distinct_interface: false,
+            min_per_stratum: 0,
+        };
+        let extra = select_diverse_top_n(
+            pool,
+            target_n,
+            &relax_cfg,
+            |c| c.sequence_with_caps.as_str(),
+            |c| c.iface_key.clone(),
+            |c| c.subclass.clone(),
+        );
+        for c in extra {
+            if selected.len() >= target_n {
+                break;
+            }
+            if !selected
+                .iter()
+                .any(|s| s.sequence_with_caps == c.sequence_with_caps)
+            {
+                selected.push(c);
+            }
+        }
+    }
+
+    let csv_path = out_dir.join(format!("top{target_n}_candidates.csv"));
+    let fasta_path = out_dir.join(format!("top{target_n}_order.fasta"));
+    let mut csv_buf = String::from(
+        "rank,goal,subclass,sequence_with_caps,sequence_core,best_state,num_chains,target_energy_or_dg_assoc,handedness_gap,selectivity_gap,dg_insert,pore_diameter_a,hydro_sasa_per_chain,passed_gates\n",
+    );
+    let mut fasta_buf = String::new();
+
+    for (idx, c) in selected.iter().enumerate() {
+        let rank = idx + 1;
+        csv_buf.push_str(&format!(
+            "{},{},{},{},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.2},{}\n",
+            rank,
+            c.goal,
+            c.subclass,
+            c.sequence_with_caps,
+            c.sequence_core,
+            c.best_state,
+            c.num_chains,
+            c.score_primary,
+            c.hand_gap,
+            c.selectivity_gap,
+            c.dg_insert,
+            c.pore_diameter_a,
+            c.hydro_sasa_per_chain,
+            c.passed_gates,
+        ));
+        fasta_buf.push_str(&format!(
+            ">cand_{rank:03}|{goal}|{sub}|{st}|sel={sel:+.2}|score={sc:.2}\n{core}\n",
+            goal = c.goal,
+            sub = c.subclass,
+            st = c.best_state,
+            sel = c.selectivity_gap,
+            sc = c.score_primary,
+            core = c.sequence_core,
+        ));
+        if !c.pdb_text.trim().is_empty() {
+            fs::write(
+                pdb_dir.join(format!("top_{rank:03}_{}.pdb", c.best_state)),
+                &c.pdb_text,
+            )?;
+        }
+    }
+    fs::write(&csv_path, csv_buf)?;
+    fs::write(&fasta_path, fasta_buf)?;
+    println!(
+        "Exported {} diverse {} candidates -> {} & {}",
+        selected.len(),
+        selected.first().map_or("campaign", |c| c.goal.as_str()),
+        csv_path.display(),
+        fasta_path.display()
+    );
+    Ok(selected)
+}
+
+fn aggregate_water_de_records(
+    abcdef_evals: Vec<AbcdefOligomerEval>,
+    lumen_evals: Vec<HexOligomerEval>,
+    min_target_n: usize,
+    max_target_n: usize,
+) -> Vec<ExportedCandidate> {
+    enum RawEv {
+        Abcdef(AbcdefOligomerEval),
+        Lumen(HexOligomerEval),
+    }
+    let mut by_seq: HashMap<String, Vec<RawEv>> = HashMap::new();
+    let mut seen_key: HashMap<(String, String), RawEv> = HashMap::new();
+
+    for ev in abcdef_evals {
+        seen_key.insert(
+            (ev.sequence_with_caps.clone(), ev.state_label.clone()),
+            RawEv::Abcdef(ev),
+        );
+    }
+    for ev in lumen_evals {
+        seen_key
+            .entry((ev.sequence_with_caps.clone(), ev.state_label.clone()))
+            .or_insert(RawEv::Lumen(ev));
+    }
+    for ((seq, _), ev) in seen_key {
+        by_seq.entry(seq).or_default().push(ev);
+    }
+
+    let mut out = Vec::with_capacity(by_seq.len());
+    for (seq, evals) in by_seq {
+        let core = strip_caps(&seq);
+        let mut best_tgt_score = f64::INFINITY;
+        let mut best_tgt_label = String::from("C6");
+        let mut best_tgt_n = 6usize;
+        let mut best_tgt_sasa = 0.0;
+        let mut best_tgt_pore = 0.0;
+        let mut best_tgt_pdb = String::new();
+        let mut best_comp = f64::INFINITY;
+        let mut subclass = String::from("water_oligomer");
+
+        for ev in evals {
+            match ev {
+                RawEv::Abcdef(e) => {
+                    subclass = "abcdef".to_string();
+                    let is_tgt = e.is_parallel && (min_target_n..=max_target_n).contains(&e.num_chains);
+                    if is_tgt && e.de_assoc_per_chain < best_tgt_score {
+                        best_tgt_score = e.de_assoc_per_chain;
+                        best_tgt_label = e.state_label;
+                        best_tgt_n = e.num_chains;
+                        best_tgt_sasa = e.buried_sc_hydro_sasa_per_chain;
+                        best_tgt_pore = e.min_pore_diameter_a;
+                        best_tgt_pdb = e.best_pdb;
+                    } else if !is_tgt && e.de_assoc_per_chain < best_comp {
+                        best_comp = e.de_assoc_per_chain;
+                    }
+                }
+                RawEv::Lumen(e) => {
+                    subclass = format!("{}:{}", e.pattern.label(), e.lumen_mode.label());
+                    let is_tgt = !e.is_homotypic_control
+                        && e.is_parallel
+                        && (min_target_n..=max_target_n).contains(&e.num_chains);
+                    if is_tgt && e.de_assoc_per_chain < best_tgt_score {
+                        best_tgt_score = e.de_assoc_per_chain;
+                        best_tgt_label = e.state_label;
+                        best_tgt_n = e.num_chains;
+                        best_tgt_sasa = 0.0;
+                        best_tgt_pore = e.min_pore_diameter_a;
+                        best_tgt_pdb = e.best_pdb;
+                    } else if !is_tgt && e.de_assoc_per_chain < best_comp {
+                        best_comp = e.de_assoc_per_chain;
+                    }
+                }
+            }
+        }
+        if !best_tgt_score.is_finite() {
+            continue;
+        }
+        let sel = if best_comp.is_finite() {
+            best_comp - best_tgt_score
+        } else {
+            0.0
+        };
+        let iface: String = core.chars().step_by(3).collect();
+        out.push(ExportedCandidate {
+            goal: "water_oligomer".to_string(),
+            subclass,
+            sequence_with_caps: seq,
+            sequence_core: core,
+            best_state: best_tgt_label,
+            num_chains: best_tgt_n,
+            score_primary: best_tgt_score,
+            hand_gap: 0.0,
+            selectivity_gap: sel,
+            dg_insert: 0.0,
+            pore_diameter_a: if best_tgt_pore.is_finite() { best_tgt_pore } else { 0.0 },
+            hydro_sasa_per_chain: best_tgt_sasa,
+            passed_gates: sel > 0.0,
+            iface_key: iface,
+            pdb_text: best_tgt_pdb,
+        });
+    }
+    out
+}
+
+fn aggregate_membrane_de_records(
+    evals: Vec<MembraneOligomerEval>,
+    min_target_n: usize,
+    max_target_n: usize,
+    max_dg_insert: f64,
+    min_pore_diam: f64,
+) -> Vec<ExportedCandidate> {
+    let mut dedup: HashMap<(String, String), MembraneOligomerEval> = HashMap::new();
+    for ev in evals {
+        dedup.insert((ev.sequence_with_caps.clone(), ev.state_label.clone()), ev);
+    }
+    let mut by_seq: HashMap<String, Vec<MembraneOligomerEval>> = HashMap::new();
+    for ((seq, _), ev) in dedup {
+        by_seq.entry(seq).or_default().push(ev);
+    }
+
+    let mut out = Vec::with_capacity(by_seq.len());
+    for (seq, list) in by_seq {
+        let core = strip_caps(&seq);
+        let mut best_tgt: Option<&MembraneOligomerEval> = None;
+        let mut best_comp = f64::INFINITY;
+        for ev in &list {
+            let is_tgt = ev.is_parallel && (min_target_n..=max_target_n).contains(&ev.num_chains);
+            if is_tgt {
+                if best_tgt.is_none_or(|b| ev.de_assoc_per_chain < b.de_assoc_per_chain) {
+                    best_tgt = Some(ev);
+                }
+            } else if ev.de_assoc_per_chain < best_comp {
+                best_comp = ev.de_assoc_per_chain;
+            }
+        }
+        let Some(tgt) = best_tgt else {
+            continue;
+        };
+        let sel = if best_comp.is_finite() {
+            best_comp - tgt.de_assoc_per_chain
+        } else {
+            0.0
+        };
+        let passed = tgt.dg_insertion_est < max_dg_insert && tgt.min_pore_diameter_a >= min_pore_diam;
+        let iface: String = core.chars().step_by(3).collect();
+        out.push(ExportedCandidate {
+            goal: "membrane_oligomer".to_string(),
+            subclass: format!(
+                "{}:{}",
+                tgt.interface_grammar.label(),
+                tgt.lumen_grammar.label()
+            ),
+            sequence_with_caps: seq,
+            sequence_core: core,
+            best_state: tgt.state_label.clone(),
+            num_chains: tgt.num_chains,
+            score_primary: tgt.de_assoc_per_chain,
+            hand_gap: 0.0,
+            selectivity_gap: sel,
+            dg_insert: tgt.dg_insertion_est,
+            pore_diameter_a: tgt.min_pore_diameter_a,
+            hydro_sasa_per_chain: tgt.buried_interface_sasa_per_chain,
+            passed_gates: passed,
+            iface_key: iface,
+            pdb_text: tgt.best_pdb.clone(),
+        });
+    }
+    out
+}
+
+fn monomer_cands_to_exported(cands: Vec<DesignCandidate>) -> Vec<ExportedCandidate> {
+    cands
+        .into_iter()
+        .map(|c| {
+            let sel = match (c.c2_min_de_assoc_per_chain, c.d1_min_de_assoc_per_chain) {
+                (Some(c2), Some(d1)) => c2.min(d1),
+                (Some(c2), None) => c2,
+                (None, Some(d1)) => d1,
+                (None, None) => c.e_3d_hand_gap,
+            };
+            ExportedCandidate {
+                goal: "monomer".to_string(),
+                subclass: c.subclass_label,
+                sequence_with_caps: c.sequence_with_caps,
+                sequence_core: c.sequence_core,
+                best_state: "monomer".to_string(),
+                num_chains: 1,
+                score_primary: c.e_3d_target,
+                hand_gap: c.e_3d_hand_gap,
+                selectivity_gap: sel,
+                dg_insert: 0.0,
+                pore_diameter_a: 0.0,
+                hydro_sasa_per_chain: c.dimer_max_buried_hydro_sasa.unwrap_or(0.0),
+                passed_gates: c.passed_monomer_gate,
+                iface_key: c.frame_a,
+                pdb_text: c.target_pdb,
+            }
+        })
+        .collect()
+}
+
+fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let target_params = resolve_target_helix_params(args.config.as_ref(), args.preset)?;
+    let default_len = match args.goal {
+        CliCampaignGoal::Monomer | CliCampaignGoal::WaterOligomer => 30,
+        CliCampaignGoal::MembraneOligomer => 42,
+    };
+    let length = args.length.unwrap_or(default_len);
+    let shard_spec = args.shard.as_deref().map(parse_shard_arg).transpose()?;
+    let ckpt_dir = args
+        .checkpoint_dir
+        .clone()
+        .unwrap_or_else(|| args.out_dir.join("checkpoints"));
+    let store = CheckpointStore::open(&ckpt_dir)?;
+    let manifest = CampaignManifest::new(
+        args.goal.slug(),
+        args.seed,
+        length,
+        args.max_seq_identity,
+        shard_spec,
+    );
+    store.write_manifest(&manifest)?;
+    fs::create_dir_all(&args.out_dir)?;
+    fs::write(
+        args.out_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest)?,
+    )?;
+
+    let ff = match &args.force_field {
+        Some(p) => BudeForceField::from_file(p)?,
+        None => BudeForceField::load_default()?,
+    };
+    let energy_opts = EnergyOptions {
+        include_interactions: false,
+        no_neighbour_backbone: true,
+        legacy_unassigned_electrostatic_type: args.legacy_electrostatics,
+    };
+    let daspr_cfg = args.daspr.into_daspr_config();
+    let surrogate = match &args.pair_csv {
+        Some(path) => PairSurrogateModel::from_csv(path, args.pair_handedness.into())?,
+        None => {
+            let cache_path = ckpt_dir.join("pair_surrogate_cache.csv");
+            load_or_build_surrogate(
+                &cache_path,
+                &target_params,
+                &ff,
+                &energy_opts,
+                &daspr_cfg,
+                args.threads,
+            )?
+        }
+    };
+
+    let exported: Vec<ExportedCandidate> = match args.goal {
+        CliCampaignGoal::Monomer => {
+            let cfg = DesignConfig {
+                length,
+                target_params,
+                sa_restarts: args.sa_restarts.unwrap_or(40),
+                sa_steps: args.sa_steps.unwrap_or(4000),
+                top_k_3d: args.coarse_pool.unwrap_or(80),
+                seed: args.seed,
+                threads: args.threads,
+                negative_design: MonomerNegativeDesignConfig {
+                    check_monomer_specificity: true,
+                    checkpoint_dir: Some(ckpt_dir.clone()),
+                    resume: args.resume,
+                    shard: shard_spec,
+                    max_seq_identity: args.max_seq_identity,
+                    ..MonomerNegativeDesignConfig::default()
+                },
+                ..DesignConfig::default()
+            };
+            let report = run_monomer_campaign(
+                &cfg,
+                args.target_candidates,
+                Some(&surrogate),
+                &ff,
+                &energy_opts,
+                &daspr_cfg,
+            )?;
+            fs::write(args.out_dir.join("monomer_campaign.csv"), report.to_csv())?;
+            monomer_cands_to_exported(report.candidates)
+        }
+        CliCampaignGoal::WaterOligomer => {
+            let abc_cfg = AbcdefWorkflowConfig {
+                length,
+                target_params: target_params.clone(),
+                role_mode: AbcdefRoleMode::Both,
+                min_target_chains: 5,
+                max_target_chains: 7,
+                sa_restarts: args.sa_restarts.unwrap_or(30),
+                sa_steps: args.sa_steps.unwrap_or(2500),
+                dimer_pool_size: args.coarse_pool.unwrap_or(60),
+                dimer_de_pop: args.de_pop.unwrap_or(12),
+                dimer_de_gens: args.de_gens.unwrap_or(8),
+                top_de: args.top_de.unwrap_or(30),
+                de_pop_size: args.de_pop.unwrap_or(16),
+                de_generations: args.de_gens.unwrap_or(12),
+                early_stop_patience: args.early_stop_patience.or(Some(4)),
+                max_seq_identity: args.max_seq_identity,
+                checkpoint_dir: Some(ckpt_dir.clone()),
+                resume: args.resume,
+                shard: shard_spec,
+                seed: args.seed,
+                threads: args.threads,
+                ..AbcdefWorkflowConfig::default()
+            };
+            let abc_rep = design_abcdef_hexamers(
+                &abc_cfg,
+                Some(&surrogate),
+                &ff,
+                &energy_opts,
+                &daspr_cfg,
+            )?;
+            fs::write(args.out_dir.join("water_abcdef_screen.csv"), abc_rep.hexamer_csv())?;
+
+            let lum_cfg = HexamerWorkflowConfig {
+                length,
+                target_params,
+                target_min_n: 5,
+                target_max_n: 7,
+                sa_restarts_per_class: args.sa_restarts.unwrap_or(20),
+                sa_steps: args.sa_steps.unwrap_or(2500),
+                coarse_pool_size: args.coarse_pool.unwrap_or(40),
+                top_de: args.top_de.unwrap_or(20),
+                de_pop_size: args.de_pop.unwrap_or(16),
+                de_generations: args.de_gens.unwrap_or(12),
+                early_stop_patience: args.early_stop_patience.or(Some(4)),
+                max_seq_identity: args.max_seq_identity,
+                checkpoint_dir: Some(ckpt_dir.clone()),
+                resume: args.resume,
+                shard: shard_spec,
+                seed: args.seed ^ 0x9e37_79b9,
+                threads: args.threads,
+                ..HexamerWorkflowConfig::default()
+            };
+            let lum_rep =
+                design_hexamers(&lum_cfg, Some(&surrogate), &ff, &energy_opts, &daspr_cfg)?;
+            fs::write(args.out_dir.join("water_lumen_screen.csv"), lum_rep.hexamer_csv())?;
+            aggregate_water_de_records(abc_rep.de_evaluations, lum_rep.de_evaluations, 5, 7)
+        }
+        CliCampaignGoal::MembraneOligomer => {
+            let mem_cfg = MembraneWorkflowConfig {
+                length,
+                target_params,
+                target_min_n: 4,
+                target_max_n: 7,
+                sa_restarts_per_class: args.sa_restarts.unwrap_or(24),
+                sa_steps: args.sa_steps.unwrap_or(2200),
+                coarse_pool_size: args.coarse_pool.unwrap_or(60),
+                top_de: args.top_de.unwrap_or(30),
+                de_pop_size: args.de_pop.unwrap_or(16),
+                de_generations: args.de_gens.unwrap_or(10),
+                early_stop_patience: args.early_stop_patience.or(Some(4)),
+                max_seq_identity: args.max_seq_identity,
+                checkpoint_dir: Some(ckpt_dir.clone()),
+                resume: args.resume,
+                shard: shard_spec,
+                seed: args.seed,
+                threads: args.threads,
+                ..MembraneWorkflowConfig::default()
+            };
+            let rep = design_membrane_oligomers(
+                &mem_cfg,
+                Some(&surrogate),
+                &ff,
+                &energy_opts,
+                &daspr_cfg,
+            )?;
+            let _ = write_membrane_report_files(&args.out_dir, &rep)?;
+            aggregate_membrane_de_records(rep.de_evaluations, 4, 7, mem_cfg.max_dg_insert, mem_cfg.min_pore_diameter_a)
+        }
+    };
+
+    export_top_candidates(&args.out_dir, args.target_candidates, args.max_seq_identity, exported)?;
+
+    if args.plot {
+        let top_csv = args.out_dir.join(format!("top{}_candidates.csv", args.target_candidates));
+        if let Some(script) = find_repo_script("plot_campaign_summary.py") {
+            let status = ProcessCommand::new("python3")
+                .arg(&script)
+                .arg(&top_csv)
+                .arg("--output")
+                .arg(args.out_dir.join("campaign_summary.png"))
+                .status()?;
+            if !status.success() {
+                return Err(format!("campaign summary script exited with {status}").into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_merge_shards(args: MergeShardsArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let store = CheckpointStore::open(&args.checkpoint_dir)?;
+    let pool = match args.goal {
+        CliCampaignGoal::Monomer => {
+            let raw: Vec<DesignCandidate> = store.read_jsonl_prefix("stage2_monomers")?;
+            let mut dedup: HashMap<String, DesignCandidate> = HashMap::new();
+            for c in raw {
+                dedup.insert(c.sequence_with_caps.clone(), c);
+            }
+            monomer_cands_to_exported(dedup.into_values().collect())
+        }
+        CliCampaignGoal::WaterOligomer => {
+            let abc: Vec<AbcdefOligomerEval> = store.read_jsonl_prefix("stage3b_abcdef")?;
+            let lum_recs: Vec<HexDeCheckpointRecord> = store.read_jsonl_prefix("stage3b_lumen")?;
+            let lum: Vec<HexOligomerEval> = lum_recs
+                .into_iter()
+                .map(|mut r| {
+                    r.eval.best_pdb = r.best_pdb;
+                    r.eval
+                })
+                .collect();
+            aggregate_water_de_records(abc, lum, 5, 7)
+        }
+        CliCampaignGoal::MembraneOligomer => {
+            let recs: Vec<MembraneDeCheckpointRecord> =
+                store.read_jsonl_prefix("stage3b_membrane")?;
+            let evals: Vec<MembraneOligomerEval> = recs
+                .into_iter()
+                .map(|mut r| {
+                    r.eval.best_pdb = r.best_pdb;
+                    r.eval
+                })
+                .collect();
+            aggregate_membrane_de_records(evals, 4, 7, -5.0, 3.5)
+        }
+    };
+    export_top_candidates(&args.out_dir, args.target_candidates, args.max_seq_identity, pool)?;
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
     let res = match cli.command {
@@ -1997,6 +3124,9 @@ fn main() {
         Command::DesignSeq(args) => run_design_seq(*args),
         Command::DesignOligomers(args) => run_design_oligomers(*args),
         Command::DesignHexamers(args) => run_design_hexamers(*args),
+        Command::DesignMembrane(args) => run_design_membrane(*args),
+        Command::Campaign(args) => run_campaign(*args),
+        Command::MergeShards(args) => run_merge_shards(args),
     };
     if let Err(err) = res {
         eprintln!("error: {err}");

@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use nalgebra::Point3;
 
 use crate::bundle::Bundle;
+use crate::energy::ScoredStructure;
 use crate::geometry::Chain;
 
 pub(crate) struct PdbAtomRecord<'a> {
@@ -155,6 +156,62 @@ pub fn to_pdb_string(chain: &Chain) -> String {
 pub fn bundle_to_pdb_string(bundle: &Bundle) -> String {
     let mut buf = Vec::new();
     write_bundle_pdb(bundle, &mut buf).expect("writing to Vec<u8> cannot fail");
+    String::from_utf8(buf).expect("PDB output is valid ASCII/UTF-8")
+}
+
+fn format_pdb_atom_name(trimmed: &str) -> String {
+    if trimmed.len() >= 4 {
+        trimmed[..4].to_string()
+    } else {
+        format!(" {:<3}", trimmed)
+    }
+}
+
+/// Formats a [`ScoredStructure`] into a normalized fixed-column PDB `String`.
+pub fn scored_structure_to_pdb_string(structure: &ScoredStructure) -> String {
+    let mut buf = Vec::new();
+    let mut serial = 1usize;
+    for chain in &structure.chains {
+        let mut last_res_name = "ALA";
+        let mut last_seq_id = 1i32;
+        for res in &chain.residues {
+            for atom in &res.atoms {
+                let atom_name = format_pdb_atom_name(&atom.atom_name);
+                let elem = if atom.element.is_empty() {
+                    atom.atom_name.get(0..1).unwrap_or("C")
+                } else {
+                    atom.element.as_str()
+                };
+                writeln!(
+                    buf,
+                    "ATOM  {:>5} {:<4} {:>3} {}{:>4}    {:>8.3}{:>8.3}{:>8.3}  1.00  0.00          {:>2}  ",
+                    serial,
+                    atom_name,
+                    res.res_name,
+                    chain.chain_id,
+                    res.seq_id,
+                    atom.pos.x,
+                    atom.pos.y,
+                    atom.pos.z,
+                    elem
+                )
+                .expect("Vec<u8> write cannot fail");
+                serial += 1;
+            }
+            last_res_name = res.res_name.as_str();
+            last_seq_id = res.seq_id;
+        }
+        if !chain.residues.is_empty() {
+            writeln!(
+                buf,
+                "TER   {:>5}      {:>3} {}{:>4}",
+                serial, last_res_name, chain.chain_id, last_seq_id
+            )
+            .expect("Vec<u8> write cannot fail");
+            serial += 1;
+        }
+    }
+    writeln!(buf, "END").expect("Vec<u8> write cannot fail");
     String::from_utf8(buf).expect("PDB output is valid ASCII/UTF-8")
 }
 

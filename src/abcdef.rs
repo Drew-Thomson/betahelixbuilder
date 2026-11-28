@@ -12,6 +12,7 @@
 //! before promoting winners to full unmasked multi-state DE validation (`C2..C7, D2, D3`).
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use rand::Rng;
 use rand::SeedableRng;
@@ -22,7 +23,9 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::bundle::{build_bundle, bundle_target_sequences};
+use crate::checkpoint::{CheckpointStore, ShardSpec};
 use crate::design::{PairSurrogateModel, residue_formal_charge};
+use crate::diversity::{DiversityConfig, select_diverse_top_n};
 use crate::energy::{
     BudeForceField, EnergyOptions, SasaReport, ScoredStructure, compute_buried_sasa,
     evaluate_bundle, internal_energy,
@@ -44,8 +47,11 @@ use crate::optimization::{
     ConvergenceStats, DeConfig, OptHelixSpec, OptObjective, OptimizeSpec, ParamDescriptor,
     ParamValue, differential_evolution, optimize_bundle,
 };
+use crate::pdb::scored_structure_to_pdb_string;
 use crate::probe::{AnchorParity, CHEM_GROUP_ORDER, ProbeConfig, probe_pair_interactions};
-use crate::sidechain::{DasprConfig, pack_bundle, pack_chain, resolve_daspr_binary};
+use crate::sidechain::{
+    DasprConfig, pack_bundle_to_structure, pack_chain_to_structure, resolve_daspr_available,
+};
 
 const SMALL_AD_RES: [CanonicalResidue; 3] = [
     CanonicalResidue::Ala,
@@ -175,16 +181,19 @@ pub enum AbcdefRoleMode {
     SmallAdSplitBc,
     /// Legacy aliphatic `(I/L/V)` at `a, d`; uncharged `(W/Y/F/Q/N/S/T/H)` at `b, c` with capped aromatics.
     AliphaticAdClassic,
+    /// Sweep both `SmallAdSplitBc` and `AliphaticAdClassic` subclasses in one unified campaign pool.
+    Both,
 }
 
 impl AbcdefRoleMode {
-    /// Parses `small-ad` / `aliphatic-ad`.
+    /// Parses `small-ad` / `aliphatic-ad` / `both`.
     pub fn parse(raw: &str) -> Result<Self, OligomerError> {
         match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
             "small-ad" | "small" | "ast" => Ok(Self::SmallAdSplitBc),
             "aliphatic-ad" | "classic" | "ilv" => Ok(Self::AliphaticAdClassic),
+            "both" | "all" => Ok(Self::Both),
             other => Err(OligomerError::InvalidConfig(format!(
-                "unknown abcdef role mode '{other}' (expected small-ad or aliphatic-ad)"
+                "unknown abcdef role mode '{other}' (expected small-ad, aliphatic-ad, or both)"
             ))),
         }
     }
@@ -194,12 +203,14 @@ impl AbcdefRoleMode {
         match self {
             Self::SmallAdSplitBc => "small_ad_split_bc",
             Self::AliphaticAdClassic => "aliphatic_ad_classic",
+            Self::Both => "both",
         }
     }
 }
 
 /// Configuration for the `abcdef` register, `Ser`-masked dimer funnel, and `> tetramer` validation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AbcdefWorkflowConfig {
     /// Peptide length (`28..=30`, default `30` = 5 exact `abcdef` repeats).
     pub length: usize,
@@ -214,6 +225,8 @@ pub struct AbcdefWorkflowConfig {
     pub max_aromatics: usize,
     /// Minimum parallel oligomer chain count defining high-oligomer targets (`5` = strictly `> tetramer`).
     pub min_target_chains: usize,
+    /// Maximum parallel oligomer chain count defining high-oligomer targets (`7` = `C5..=C7`).
+    pub max_target_chains: usize,
     /// Exclude Arginine (`R`/`r`) on solvent-exposed `e, f` positions.
     pub exclude_arg: bool,
     /// Weight on monomer chiral gap during Stage 1/2 ranking.
@@ -243,10 +256,20 @@ pub struct AbcdefWorkflowConfig {
     /// Stage 3B unmasked bundle DE population size and generation count.
     pub de_pop_size: usize,
     pub de_generations: usize,
+    /// Optional DE early-stopping patience (generations without > 0.05 improvement).
+    pub early_stop_patience: Option<usize>,
+    /// Maximum stereochemical sequence identity during diversity selection (default `0.85`).
+    pub max_seq_identity: f64,
     pub tail_drop_tol_per_chain: f64,
     pub last_drop_tol_per_chain: f64,
     pub seed: u64,
     pub threads: Option<usize>,
+    /// Optional checkpoint directory for resumable JSONL execution.
+    pub checkpoint_dir: Option<PathBuf>,
+    /// Resume from existing JSONL checkpoints in `checkpoint_dir`.
+    pub resume: bool,
+    /// Optional shard filter for distributed execution.
+    pub shard: Option<ShardSpec>,
 }
 
 impl Default for AbcdefWorkflowConfig {
@@ -264,6 +287,7 @@ impl Default for AbcdefWorkflowConfig {
             min_aromatics: 1,
             max_aromatics: 2,
             min_target_chains: 5,
+            max_target_chains: 7,
             exclude_arg: false,
             monomer_specificity_weight: 0.45,
             sa_restarts: 24,
@@ -280,10 +304,15 @@ impl Default for AbcdefWorkflowConfig {
             states,
             de_pop_size: 16,
             de_generations: 12,
+            early_stop_patience: None,
+            max_seq_identity: 0.85,
             tail_drop_tol_per_chain: 0.25,
             last_drop_tol_per_chain: 0.05,
             seed: 42,
             threads: None,
+            checkpoint_dir: None,
+            resume: false,
+            shard: None,
         }
     }
 }
@@ -608,10 +637,10 @@ fn validate_config(config: &AbcdefWorkflowConfig) -> Result<(), OligomerError> {
             config.length
         )));
     }
-    if config.min_target_chains < 3 {
+    if config.min_target_chains < 3 || config.max_target_chains < config.min_target_chains {
         return Err(OligomerError::InvalidConfig(format!(
-            "min_target_chains must be >= 3, got {}",
-            config.min_target_chains
+            "invalid target chain band {}..={}",
+            config.min_target_chains, config.max_target_chains
         )));
     }
     if config.min_aromatics > config.max_aromatics {
@@ -653,10 +682,11 @@ fn count_aromatics(indices: &[usize]) -> usize {
 }
 
 /// Evaluates an `abcdef` candidate vector against the active register role rules and aromatic cap.
-fn validate_abcdef_indices(
+fn validate_abcdef_indices_with_role(
     layout: &AbcdefLayout,
     res_indices: &[usize],
     config: &AbcdefWorkflowConfig,
+    role_mode: AbcdefRoleMode,
     split_orient: BcSplitOrient,
 ) -> bool {
     let n_arom = count_aromatics(res_indices);
@@ -671,8 +701,8 @@ fn validate_abcdef_indices(
             .all(|&i| pool.contains(&CHEM_GROUP_ORDER[res_indices[i]]))
     };
 
-    match config.role_mode {
-        AbcdefRoleMode::SmallAdSplitBc => {
+    match role_mode {
+        AbcdefRoleMode::SmallAdSplitBc | AbcdefRoleMode::Both => {
             if !check_all(&layout.a_indices, &SMALL_AD_RES)
                 || !check_all(&layout.d_indices, &SMALL_AD_RES)
             {
@@ -727,6 +757,16 @@ fn validate_abcdef_indices(
     (-2..=4).contains(&net_q)
 }
 
+#[cfg(test)]
+fn validate_abcdef_indices(
+    layout: &AbcdefLayout,
+    res_indices: &[usize],
+    config: &AbcdefWorkflowConfig,
+    split_orient: BcSplitOrient,
+) -> bool {
+    validate_abcdef_indices_with_role(layout, res_indices, config, config.role_mode, split_orient)
+}
+
 /// Scores chemical steric/aromatic asymmetry between `A (f-a-b-c)` and `B (b-c-d-e)` so `AB`
 /// favors heterotypic complementarity rather than symmetric `AA`/`BB` self-docking.
 fn ab_asymmetry_bonus(layout: &AbcdefLayout, res_indices: &[usize]) -> f64 {
@@ -753,10 +793,11 @@ fn ab_asymmetry_bonus(layout: &AbcdefLayout, res_indices: &[usize]) -> f64 {
     diff_ad + diff_bc + 0.5 * e_f_contrast
 }
 
-fn generate_stage1_abcdef(
+fn generate_stage1_abcdef_with_role(
     layout: &AbcdefLayout,
     surrogate: &PairSurrogateModel,
     config: &AbcdefWorkflowConfig,
+    role_mode: AbcdefRoleMode,
     split_orient: BcSplitOrient,
     rng: &mut ChaCha8Rng,
 ) -> Vec<(Vec<usize>, f64, f64, f64)> {
@@ -769,16 +810,16 @@ fn generate_stage1_abcdef(
         .filter(|&a| !config.exclude_arg || a != CanonicalResidue::Arg)
         .collect();
 
-    let (a_choices, d_choices): (&[CanonicalResidue], &[CanonicalResidue]) = match config.role_mode {
-        AbcdefRoleMode::SmallAdSplitBc => (&SMALL_AD_RES, &SMALL_AD_RES),
+    let (a_choices, d_choices): (&[CanonicalResidue], &[CanonicalResidue]) = match role_mode {
+        AbcdefRoleMode::SmallAdSplitBc | AbcdefRoleMode::Both => (&SMALL_AD_RES, &SMALL_AD_RES),
         AbcdefRoleMode::AliphaticAdClassic => (&ALIPHATIC_SEAM, &ALIPHATIC_SEAM),
     };
     let (b_choices, c_choices): (Vec<CanonicalResidue>, Vec<CanonicalResidue>) =
-        match (config.role_mode, split_orient) {
-            (AbcdefRoleMode::SmallAdSplitBc, BcSplitOrient::AromBAliphC) => {
+        match (role_mode, split_orient) {
+            (AbcdefRoleMode::SmallAdSplitBc | AbcdefRoleMode::Both, BcSplitOrient::AromBAliphC) => {
                 (bc_mixed.clone(), ALIPHATIC_SEAM.to_vec())
             }
-            (AbcdefRoleMode::SmallAdSplitBc, BcSplitOrient::AliphBAromC) => {
+            (AbcdefRoleMode::SmallAdSplitBc | AbcdefRoleMode::Both, BcSplitOrient::AliphBAromC) => {
                 (ALIPHATIC_SEAM.to_vec(), bc_mixed.clone())
             }
             (AbcdefRoleMode::AliphaticAdClassic, _) => (bc_mixed.clone(), bc_mixed.clone()),
@@ -796,7 +837,7 @@ fn generate_stage1_abcdef(
         *aa = match i % 6 {
             0 => frame_a[turn_par],
             1 => {
-                if config.role_mode == AbcdefRoleMode::SmallAdSplitBc
+                if role_mode != AbcdefRoleMode::AliphaticAdClassic
                     && split_orient == BcSplitOrient::AromBAliphC
                 {
                     *bc_polar.choose(rng).unwrap()
@@ -805,7 +846,7 @@ fn generate_stage1_abcdef(
                 }
             }
             2 => {
-                if config.role_mode == AbcdefRoleMode::SmallAdSplitBc
+                if role_mode != AbcdefRoleMode::AliphaticAdClassic
                     && split_orient == BcSplitOrient::AliphBAromC
                 {
                     *bc_polar.choose(rng).unwrap()
@@ -820,9 +861,13 @@ fn generate_stage1_abcdef(
     }
 
     // Seed `min_aromatics..=max_aromatics` aromatics into the designated aromatic sector
-    let arom_slots: Vec<usize> = match (config.role_mode, split_orient) {
-        (AbcdefRoleMode::SmallAdSplitBc, BcSplitOrient::AromBAliphC) => layout.b_indices.clone(),
-        (AbcdefRoleMode::SmallAdSplitBc, BcSplitOrient::AliphBAromC) => layout.c_indices.clone(),
+    let arom_slots: Vec<usize> = match (role_mode, split_orient) {
+        (AbcdefRoleMode::SmallAdSplitBc | AbcdefRoleMode::Both, BcSplitOrient::AromBAliphC) => {
+            layout.b_indices.clone()
+        }
+        (AbcdefRoleMode::SmallAdSplitBc | AbcdefRoleMode::Both, BcSplitOrient::AliphBAromC) => {
+            layout.c_indices.clone()
+        }
         (AbcdefRoleMode::AliphaticAdClassic, _) => layout
             .b_indices
             .iter()
@@ -851,7 +896,7 @@ fn generate_stage1_abcdef(
 
     let eval_aa = |aas: &[CanonicalResidue]| -> Option<(Vec<usize>, f64, f64, f64)> {
         let idx: Vec<usize> = aas.iter().map(|&aa| res_idx(aa)).collect();
-        if !validate_abcdef_indices(layout, &idx, config, split_orient) {
+        if !validate_abcdef_indices_with_role(layout, &idx, config, role_mode, split_orient) {
             return None;
         }
         let (st, sd) = surrogate.evaluate_indices(&idx, config.target_params.handedness);
@@ -929,6 +974,17 @@ fn generate_stage1_abcdef(
     archive
 }
 
+#[cfg(test)]
+fn generate_stage1_abcdef(
+    layout: &AbcdefLayout,
+    surrogate: &PairSurrogateModel,
+    config: &AbcdefWorkflowConfig,
+    split_orient: BcSplitOrient,
+    rng: &mut ChaCha8Rng,
+) -> Vec<(Vec<usize>, f64, f64, f64)> {
+    generate_stage1_abcdef_with_role(layout, surrogate, config, config.role_mode, split_orient, rng)
+}
+
 fn score_single_chain_3d(
     seq: &Sequence,
     params: &HelixParams,
@@ -939,9 +995,7 @@ fn score_single_chain_3d(
     let bb = seq.as_poly_ala(true);
     let chain = crate::geometry::build_beta_helix(&bb, params, 'A')
         .map_err(|e| OligomerError::Evaluation(e.to_string()))?;
-    let pdb = pack_chain(&chain, seq, daspr_cfg)?;
-    let st = ScoredStructure::from_pdb_str(&pdb)
-        .map_err(|e| OligomerError::Evaluation(e.to_string()))?;
+    let st = pack_chain_to_structure(&chain, seq, daspr_cfg)?;
     Ok(internal_energy(&st, ff, energy_opts).total)
 }
 
@@ -967,7 +1021,7 @@ struct AbcdefSeed {
     e_mono_b: f64,
 }
 
-fn r_min_safe_for_sym(symmetry: Symmetry, params: &HelixParams) -> f64 {
+pub(crate) fn r_min_safe_for_sym(symmetry: Symmetry, params: &HelixParams) -> f64 {
     let r_min_minor = 0.5 * (params.radius_l + params.radius_d);
     let m = match symmetry {
         Symmetry::Cn(n) => n,
@@ -1043,8 +1097,7 @@ fn run_ab_heterodimer_de(
                     continue;
                 }
                 if let Ok(seqs) = bundle_target_sequences(&spec)
-                    && let Ok(packed) = pack_bundle(&bundle, &seqs, daspr_cfg)
-                    && let Ok(st) = ScoredStructure::from_pdb_str(&packed)
+                    && let Ok(st) = pack_bundle_to_structure(&bundle, &seqs, daspr_cfg)
                 {
                     let e = evaluate_bundle(&st, ff, energy_opts).internal.total;
                     if e < best_coarse.2 {
@@ -1093,6 +1146,8 @@ fn run_ab_heterodimer_de(
         seed: config.seed ^ (cand_id as u64 * 193),
         threads: None,
         store_history: false,
+        early_stop_patience: config.early_stop_patience,
+        ..DeConfig::default()
     };
 
     let decode_vals = |norm: &[f64]| -> (f64, f64, f64, f64, f64) {
@@ -1117,10 +1172,7 @@ fn run_ab_heterodimer_de(
         let Ok(seqs) = bundle_target_sequences(&spec) else {
             return 1.0e9;
         };
-        let Ok(packed) = pack_bundle(&bundle, &seqs, daspr_cfg) else {
-            return 1.0e9;
-        };
-        let Ok(st) = ScoredStructure::from_pdb_str(&packed) else {
+        let Ok(st) = pack_bundle_to_structure(&bundle, &seqs, daspr_cfg) else {
             return 1.0e9;
         };
         evaluate_bundle(&st, ff, energy_opts).internal.total
@@ -1138,10 +1190,9 @@ fn run_ab_heterodimer_de(
     let bundle = build_bundle(&best_spec).map_err(|e| OligomerError::Evaluation(e.to_string()))?;
     let seqs =
         bundle_target_sequences(&best_spec).map_err(|e| OligomerError::Evaluation(e.to_string()))?;
-    let packed =
-        pack_bundle(&bundle, &seqs, daspr_cfg).map_err(|e| OligomerError::Evaluation(e.to_string()))?;
-    let st = ScoredStructure::from_pdb_str(&packed)
+    let st = pack_bundle_to_structure(&bundle, &seqs, daspr_cfg)
         .map_err(|e| OligomerError::Evaluation(e.to_string()))?;
+    let packed = scored_structure_to_pdb_string(&st);
     let rep = evaluate_bundle(&st, ff, energy_opts);
     let sasa: SasaReport = compute_buried_sasa(&st, ff, 1.4, 92);
 
@@ -1220,6 +1271,8 @@ fn run_homotypic_dimer_de(
             seed: config.seed ^ ((cand_id as u64 * 257) + usize::from(!is_a) as u64),
             threads: None,
             store_history: false,
+            early_stop_patience: config.early_stop_patience,
+            ..DeConfig::default()
         },
         helices: vec![OptHelixSpec {
             sequence: seq_str.clone(),
@@ -1234,6 +1287,7 @@ fn run_homotypic_dimer_de(
             minor_params: config.target_params.clone(),
             chain_id: None,
         }],
+        ..OptimizeSpec::default()
     };
 
     let opt_res = optimize_bundle(&opt_spec, ff, energy_opts, daspr_cfg)
@@ -1274,6 +1328,14 @@ fn run_homotypic_dimer_de(
     })
 }
 
+#[derive(Serialize, Deserialize)]
+struct AbcdefDimerCkpt {
+    seq_with_caps: String,
+    ab: AbcdefDimerEval,
+    aa: AbcdefDimerEval,
+    bb: AbcdefDimerEval,
+}
+
 fn run_abcdef_inner(
     config: &AbcdefWorkflowConfig,
     surrogate: &PairSurrogateModel,
@@ -1283,56 +1345,89 @@ fn run_abcdef_inner(
 ) -> Result<AbcdefWorkflowReport, OligomerError> {
     let layout = AbcdefLayout::build(config.length)?;
 
-    // Stage 1: Diverse `abcdef` SA search across restarts (balanced b-aromatic vs c-aromatic when split)
-    let mut sa_samples: Vec<(BcSplitOrient, Vec<usize>, f64, f64, f64)> = (0..config.sa_restarts)
+    // Stage 1: Diverse `abcdef` SA search across restarts (supports SmallAdSplitBc, AliphaticAdClassic, or Both)
+    let mut sa_samples: Vec<(AbcdefRoleMode, BcSplitOrient, Vec<usize>, f64, f64, f64)> = (0
+        ..config.sa_restarts)
         .into_par_iter()
         .flat_map(|r_idx| {
-            let orient = if r_idx % 2 == 0 {
-                BcSplitOrient::AromBAliphC
-            } else {
-                BcSplitOrient::AliphBAromC
+            let (eff_role, orient) = match config.role_mode {
+                AbcdefRoleMode::SmallAdSplitBc => (
+                    AbcdefRoleMode::SmallAdSplitBc,
+                    if r_idx % 2 == 0 {
+                        BcSplitOrient::AromBAliphC
+                    } else {
+                        BcSplitOrient::AliphBAromC
+                    },
+                ),
+                AbcdefRoleMode::AliphaticAdClassic => (
+                    AbcdefRoleMode::AliphaticAdClassic,
+                    BcSplitOrient::AromBAliphC,
+                ),
+                AbcdefRoleMode::Both => match r_idx % 3 {
+                    0 => (AbcdefRoleMode::SmallAdSplitBc, BcSplitOrient::AromBAliphC),
+                    1 => (AbcdefRoleMode::SmallAdSplitBc, BcSplitOrient::AliphBAromC),
+                    _ => (
+                        AbcdefRoleMode::AliphaticAdClassic,
+                        BcSplitOrient::AromBAliphC,
+                    ),
+                },
             };
             let seed = config.seed
                 ^ ((r_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let mut rng = ChaCha8Rng::seed_from_u64(seed);
-            generate_stage1_abcdef(&layout, surrogate, config, orient, &mut rng)
+            generate_stage1_abcdef_with_role(&layout, surrogate, config, eff_role, orient, &mut rng)
                 .into_iter()
-                .map(|(ix, st, sg, asym)| (orient, ix, st, sg, asym))
+                .map(|(ix, st, sg, asym)| (eff_role, orient, ix, st, sg, asym))
                 .collect::<Vec<_>>()
         })
         .collect();
 
     sa_samples.sort_by(|a, b| {
-        let sa = a.2 - config.monomer_specificity_weight * a.3 - 1.5 * a.4;
-        let sb = b.2 - config.monomer_specificity_weight * b.3 - 1.5 * b.4;
-        sa.total_cmp(&sb).then_with(|| a.1.cmp(&b.1))
+        let sa = a.3 - config.monomer_specificity_weight * a.4 - 1.5 * a.5;
+        let sb = b.3 - config.monomer_specificity_weight * b.4 - 1.5 * b.5;
+        sa.total_cmp(&sb).then_with(|| a.2.cmp(&b.2))
     });
 
-    // Interleave balanced representatives from AromBAliphC and AliphBAromC
+    // Deduplicate and apply pre-3D diversity filter across role/orientation subclasses
     let mut seen = HashSet::new();
-    let mut unique_entries: Vec<(BcSplitOrient, Vec<usize>)> = Vec::new();
-    let target_stage2 = config.dimer_pool_size * 2;
-    for target_orient in [BcSplitOrient::AromBAliphC, BcSplitOrient::AliphBAromC] {
-        let mut count_for_orient = 0usize;
-        let max_per = target_stage2 / 2;
-        for (orient, idx, _, _, _) in &sa_samples {
-            if *orient == target_orient && seen.insert(idx.clone()) {
-                unique_entries.push((*orient, idx.clone()));
-                count_for_orient += 1;
-                if count_for_orient >= max_per {
-                    break;
-                }
-            }
-        }
-    }
-    for (orient, idx, _, _, _) in sa_samples {
-        if unique_entries.len() >= target_stage2 {
-            break;
-        }
+    let mut deduped: Vec<(AbcdefRoleMode, BcSplitOrient, String, Vec<usize>)> = Vec::new();
+    for (eff_role, orient, idx, _, _, _) in sa_samples {
         if seen.insert(idx.clone()) {
-            unique_entries.push((orient, idx));
+            let seq_core = indices_to_sequence(&idx, config.n_cap, config.c_cap).to_daspr_string();
+            deduped.push((eff_role, orient, seq_core, idx));
         }
     }
+    let target_stage2 = config.dimer_pool_size * 2;
+    let pre_div = DiversityConfig {
+        max_seq_identity: (config.max_seq_identity + 0.05).min(0.92),
+        require_distinct_interface: true,
+        min_per_stratum: (target_stage2 / 4).max(1),
+    };
+    let unique_entries: Vec<(AbcdefRoleMode, BcSplitOrient, Vec<usize>)> = select_diverse_top_n(
+        deduped,
+        target_stage2,
+        &pre_div,
+        |x| &x.2,
+        |x| {
+            format!(
+                "{}+{}+{}+{}",
+                format_sector_codes(&layout.a_indices, &x.3),
+                format_sector_codes(&layout.b_indices, &x.3),
+                format_sector_codes(&layout.c_indices, &x.3),
+                format_sector_codes(&layout.d_indices, &x.3),
+            )
+        },
+        |x| {
+            let o = match x.1 {
+                BcSplitOrient::AromBAliphC => "ab",
+                BcSplitOrient::AliphBAromC => "ba",
+            };
+            format!("{}_{}", x.0.label(), o)
+        },
+    )
+    .into_iter()
+    .map(|(r, o, _, ix)| (r, o, ix))
+    .collect();
 
     if unique_entries.is_empty() {
         return Err(OligomerError::Evaluation(
@@ -1344,7 +1439,7 @@ fn run_abcdef_inner(
     let decoy_params = config.target_params.mirror_enantiomer();
     let mut seeds: Vec<AbcdefSeed> = unique_entries
         .into_par_iter()
-        .filter_map(|(split_orient, indices)| {
+        .filter_map(|(eff_role, split_orient, indices)| {
             let seq = indices_to_sequence(&indices, config.n_cap, config.c_cap);
             let idx_a = layout.mask_for_interface_a(&indices);
             let idx_b = layout.mask_for_interface_b(&indices);
@@ -1365,9 +1460,13 @@ fn run_abcdef_inner(
             let e_mb = score_single_chain_3d(&seq_b, &config.target_params, ff, energy_opts, daspr_cfg)
                 .ok()?;
 
-            let mode_str = match (config.role_mode, split_orient) {
-                (AbcdefRoleMode::SmallAdSplitBc, BcSplitOrient::AromBAliphC) => "ast_aromB_aliphC",
-                (AbcdefRoleMode::SmallAdSplitBc, BcSplitOrient::AliphBAromC) => "ast_aliphB_aromC",
+            let mode_str = match (eff_role, split_orient) {
+                (AbcdefRoleMode::SmallAdSplitBc | AbcdefRoleMode::Both, BcSplitOrient::AromBAliphC) => {
+                    "ast_aromB_aliphC"
+                }
+                (AbcdefRoleMode::SmallAdSplitBc | AbcdefRoleMode::Both, BcSplitOrient::AliphBAromC) => {
+                    "ast_aliphB_aromC"
+                }
                 (AbcdefRoleMode::AliphaticAdClassic, _) => "ilv_classic",
             };
 
@@ -1412,7 +1511,51 @@ fn run_abcdef_inner(
             })
             .then_with(|| a.seq_with_caps.cmp(&b.seq_with_caps))
     });
-    seeds.truncate(config.dimer_pool_size);
+    let stage2_div = DiversityConfig {
+        max_seq_identity: config.max_seq_identity,
+        require_distinct_interface: true,
+        min_per_stratum: (config.dimer_pool_size / 4).max(1),
+    };
+    seeds = select_diverse_top_n(
+        seeds,
+        config.dimer_pool_size,
+        &stage2_div,
+        |s| &s.seq_with_caps,
+        |s| format!("{}+{}+{}+{}", s.a_core, s.b_core, s.c_core, s.d_core),
+        |s| s.role_mode_label.clone(),
+    );
+
+    let store = match &config.checkpoint_dir {
+        Some(dir) => Some(
+            CheckpointStore::open(dir)
+                .map_err(|e| OligomerError::Evaluation(format!("checkpoint open failed: {e}")))?,
+        ),
+        None => None,
+    };
+    let shard_tag = config
+        .shard
+        .map_or_else(|| "all".to_string(), |s| s.file_tag());
+    let dimer_ckpt_file = format!("stage3a_dimers_{shard_tag}.jsonl");
+    let olig_ckpt_file = format!("stage3b_abcdef_{shard_tag}.jsonl");
+
+    let mut resumed_dimers: HashMap<String, AbcdefDimerCkpt> = HashMap::new();
+    let mut resumed_olig: HashMap<(String, String), AbcdefOligomerEval> = HashMap::new();
+    if config.resume
+        && let Some(st) = &store
+    {
+        for rec in st
+            .read_jsonl::<AbcdefDimerCkpt>(&dimer_ckpt_file)
+            .map_err(|e| OligomerError::Evaluation(e.to_string()))?
+        {
+            resumed_dimers.insert(rec.seq_with_caps.clone(), rec);
+        }
+        for rec in st
+            .read_jsonl::<AbcdefOligomerEval>(&olig_ckpt_file)
+            .map_err(|e| OligomerError::Evaluation(e.to_string()))?
+        {
+            resumed_olig.insert((rec.sequence_with_caps.clone(), rec.state_label.clone()), rec);
+        }
+    }
 
     // Stage 3A: Flat-parallel `Ser`-masked AB_het / AA_hom / BB_hom dimer screen + SASA
     #[derive(Clone, Copy)]
@@ -1422,7 +1565,30 @@ fn run_abcdef_inner(
         Bb,
     }
     let mut dimer_jobs = Vec::with_capacity(seeds.len() * 3);
+    let mut dimer_evals_out = Vec::with_capacity(seeds.len() * 3);
+    let mut dimers_by_cand: HashMap<usize, (AbcdefDimerEval, AbcdefDimerEval, AbcdefDimerEval)> =
+        HashMap::new();
+
     for (ci, seed) in seeds.iter().enumerate() {
+        let cand_id = ci + 1;
+        if let Some(sh) = config.shard
+            && !sh.contains(cand_id)
+        {
+            continue;
+        }
+        if let Some(prev) = resumed_dimers.get(&seed.seq_with_caps) {
+            let mut ab = prev.ab.clone();
+            let mut aa = prev.aa.clone();
+            let mut bb = prev.bb.clone();
+            ab.candidate_id = cand_id;
+            aa.candidate_id = cand_id;
+            bb.candidate_id = cand_id;
+            dimer_evals_out.push(ab.clone());
+            dimer_evals_out.push(aa.clone());
+            dimer_evals_out.push(bb.clone());
+            dimers_by_cand.insert(ci, (ab, aa, bb));
+            continue;
+        }
         dimer_jobs.push((ci, seed, DimerJobKind::Ab));
         dimer_jobs.push((ci, seed, DimerJobKind::Aa));
         dimer_jobs.push((ci, seed, DimerJobKind::Bb));
@@ -1455,9 +1621,6 @@ fn run_abcdef_inner(
         })
         .collect();
 
-    let mut dimer_evals_out = Vec::with_capacity(seeds.len() * 3);
-    let mut dimers_by_cand: HashMap<usize, (AbcdefDimerEval, AbcdefDimerEval, AbcdefDimerEval)> =
-        HashMap::new();
     let mut grouped: HashMap<usize, Vec<AbcdefDimerEval>> = HashMap::new();
     for (ci, ev_opt) in dimer_res {
         if let Some(ev) = ev_opt {
@@ -1470,13 +1633,24 @@ fn run_abcdef_inner(
             list.iter().find(|d| d.dimer_kind == "AA_hom").cloned(),
             list.iter().find(|d| d.dimer_kind == "BB_hom").cloned(),
         ) {
+            if let Some(st) = &store {
+                let _ = st.append_jsonl(
+                    &dimer_ckpt_file,
+                    &AbcdefDimerCkpt {
+                        seq_with_caps: seeds[ci].seq_with_caps.clone(),
+                        ab: ab.clone(),
+                        aa: aa.clone(),
+                        bb: bb.clone(),
+                    },
+                );
+            }
             dimer_evals_out.push(ab.clone());
             dimer_evals_out.push(aa.clone());
             dimer_evals_out.push(bb.clone());
             dimers_by_cand.insert(ci, (ab, aa, bb));
         }
     }
-    if dimers_by_cand.is_empty() {
+    if dimers_by_cand.is_empty() && config.shard.is_none() {
         return Err(OligomerError::Evaluation(
             "all Stage-3A Ser-masked dimer candidates failed packing".to_string(),
         ));
@@ -1595,8 +1769,7 @@ fn run_abcdef_inner(
                     return None;
                 }
                 let seqs = bundle_target_sequences(&spec).ok()?;
-                let packed = pack_bundle(&bundle, &seqs, daspr_cfg).ok()?;
-                let st = ScoredStructure::from_pdb_str(&packed).ok()?;
+                let st = pack_bundle_to_structure(&bundle, &seqs, daspr_cfg).ok()?;
                 let rep = evaluate_bundle(&st, ff, energy_opts);
                 Some((r, p, rep.internal.total))
             };
@@ -1634,6 +1807,11 @@ fn run_abcdef_inner(
     let de_raw: Vec<Option<(usize, AbcdefOligomerEval)>> = de_jobs
         .into_par_iter()
         .map(|(ci, si, seed, target)| {
+            if let Some(prev) = resumed_olig.get(&(seed.seq_with_caps.clone(), target.label.clone())) {
+                let mut ev = prev.clone();
+                ev.candidate_id = ci + 1;
+                return Some((ci, ev));
+            }
             let cand_id = ci + 1;
             let (coarse_r, coarse_p, _) = best_coarse.get(&(ci, si)).copied().unwrap_or_else(|| {
                 (
@@ -1673,6 +1851,8 @@ fn run_abcdef_inner(
                     seed: config.seed ^ ((cand_id as u64 * 179) + si as u64),
                     threads: None,
                     store_history: false,
+                    early_stop_patience: config.early_stop_patience,
+                    ..DeConfig::default()
                 },
                 helices: vec![OptHelixSpec {
                     sequence: seed.seq_with_caps.clone(),
@@ -1687,6 +1867,7 @@ fn run_abcdef_inner(
                     minor_params: config.target_params.clone(),
                     chain_id: None,
                 }],
+                ..OptimizeSpec::default()
             };
 
             let opt_res = match optimize_bundle(&opt_spec, ff, energy_opts, daspr_cfg) {
@@ -1713,37 +1894,38 @@ fn run_abcdef_inner(
             let e_int = opt_res.best_energy.internal.total;
             let e_per_chain = e_int / (m_chains as f64);
 
-            Some((
-                ci,
-                AbcdefOligomerEval {
-                    candidate_id: cand_id,
-                    sequence_with_caps: seed.seq_with_caps.clone(),
-                    state_label: target.label.clone(),
-                    num_chains: m_chains,
-                    is_parallel: target.is_parallel(),
-                    coarse_best_radius: coarse_r,
-                    coarse_best_pitch: coarse_p,
-                    opt_radius: h0.bundle_radius,
-                    opt_pitch: h0.pitch.unwrap_or(0.0),
-                    opt_phi_c_alpha_deg: h0.phi_c_alpha_deg,
-                    opt_z_offset: h0.z_offset,
-                    min_interchain_ca_dist: measure_min_ca_distance(&opt_res.best_spec),
-                    min_pore_diameter_a: min_pore_diam,
-                    buried_total_sasa_per_chain: sasa.buried_total_per_chain,
-                    buried_sc_hydro_sasa_per_chain: sasa.buried_sc_hydro_per_chain,
-                    buried_sc_hydro_fraction: sasa.buried_sc_hydro_fraction,
-                    e_bundle_internal: e_int,
-                    e_per_chain,
-                    de_assoc_per_chain: e_per_chain - seed.e_r,
-                    e_inter_per_chain: opt_res.best_energy.interaction.total / (m_chains as f64),
-                    still_minimizing: conv.still_minimizing,
-                    tail_drop_per_chain: conv.tail_drop_per_chain,
-                    last_gen_drop_per_chain: conv.last_gen_drop_per_chain,
-                    final_pop_std_per_chain: conv.final_pop_std_per_chain,
-                    boundary_hits: conv.boundary_hits,
-                    best_pdb: opt_res.best_pdb,
-                },
-            ))
+            let ev = AbcdefOligomerEval {
+                candidate_id: cand_id,
+                sequence_with_caps: seed.seq_with_caps.clone(),
+                state_label: target.label.clone(),
+                num_chains: m_chains,
+                is_parallel: target.is_parallel(),
+                coarse_best_radius: coarse_r,
+                coarse_best_pitch: coarse_p,
+                opt_radius: h0.bundle_radius,
+                opt_pitch: h0.pitch.unwrap_or(0.0),
+                opt_phi_c_alpha_deg: h0.phi_c_alpha_deg,
+                opt_z_offset: h0.z_offset,
+                min_interchain_ca_dist: measure_min_ca_distance(&opt_res.best_spec),
+                min_pore_diameter_a: if min_pore_diam.is_finite() { min_pore_diam } else { 0.0 },
+                buried_total_sasa_per_chain: sasa.buried_total_per_chain,
+                buried_sc_hydro_sasa_per_chain: sasa.buried_sc_hydro_per_chain,
+                buried_sc_hydro_fraction: sasa.buried_sc_hydro_fraction,
+                e_bundle_internal: e_int,
+                e_per_chain,
+                de_assoc_per_chain: e_per_chain - seed.e_r,
+                e_inter_per_chain: opt_res.best_energy.interaction.total / (m_chains as f64),
+                still_minimizing: conv.still_minimizing,
+                tail_drop_per_chain: conv.tail_drop_per_chain,
+                last_gen_drop_per_chain: conv.last_gen_drop_per_chain,
+                final_pop_std_per_chain: conv.final_pop_std_per_chain,
+                boundary_hits: conv.boundary_hits,
+                best_pdb: opt_res.best_pdb,
+            };
+            if let Some(st) = &store {
+                let _ = st.append_jsonl(&olig_ckpt_file, &ev);
+            }
+            Some((ci, ev))
         })
         .collect();
 
@@ -1754,7 +1936,11 @@ fn run_abcdef_inner(
         de_by_cand.entry(ci).or_default().push(ev);
     }
 
-    let target_label = format!("C{}+", config.min_target_chains);
+    let target_label = if config.min_target_chains == config.max_target_chains {
+        format!("C{}", config.min_target_chains)
+    } else {
+        format!("C{}-C{}", config.min_target_chains, config.max_target_chains)
+    };
     let mut monomers_out = Vec::with_capacity(seeds.len());
     for (ci, seed) in seeds.iter().enumerate() {
         let Some((ab, aa, bb)) = dimers_by_cand.get(&ci) else {
@@ -1774,12 +1960,15 @@ fn run_abcdef_inner(
                     .iter()
                     .min_by(|x, y| x.de_assoc_per_chain.total_cmp(&y.de_assoc_per_chain))
                     .expect("non-empty DE results");
-                let is_high_parallel =
-                    |e: &&AbcdefOligomerEval| e.is_parallel && e.num_chains >= config.min_target_chains;
+                let is_target_band = |e: &&AbcdefOligomerEval| {
+                    e.is_parallel
+                        && (config.min_target_chains..=config.max_target_chains)
+                            .contains(&e.num_chains)
+                };
                 let best_high = evals
                     .iter()
                     .filter(|e| {
-                        is_high_parallel(e)
+                        is_target_band(e)
                             && e.min_interchain_ca_dist <= config.max_contact_ca_dist
                             && e.e_inter_per_chain < -2.0
                     })
@@ -1787,7 +1976,7 @@ fn run_abcdef_inner(
                     .or_else(|| {
                         evals
                             .iter()
-                            .filter(is_high_parallel)
+                            .filter(is_target_band)
                             .min_by(|x, y| x.de_assoc_per_chain.total_cmp(&y.de_assoc_per_chain))
                     });
                 let high_label = best_high.map_or_else(|| "none".to_string(), |e| e.state_label.clone());
@@ -1795,10 +1984,14 @@ fn run_abcdef_inner(
                 let t_sasa = best_high.map_or(f64::NAN, |e| e.buried_sc_hydro_sasa_per_chain);
                 let pore = best_high.map_or(f64::NAN, |e| e.min_pore_diameter_a);
                 let min_ca = best_high.map_or(f64::NAN, |e| e.min_interchain_ca_dist);
-                // Specificity vs ALL low-order / antiparallel competitors (`num_chains < min_target_chains` or `!is_parallel`)
+                // Specificity vs ALL competitors outside target stoichiometry band (including C2..C4, C8, D2, D3)
                 let best_low = evals
                     .iter()
-                    .filter(|e| !e.is_parallel || e.num_chains < config.min_target_chains)
+                    .filter(|e| {
+                        !e.is_parallel
+                            || e.num_chains < config.min_target_chains
+                            || e.num_chains > config.max_target_chains
+                    })
                     .map(|e| e.de_assoc_per_chain)
                     .fold(f64::INFINITY, f64::min);
                 let c_gap = if best_low.is_finite() && t_assoc.is_finite() {
@@ -1890,7 +2083,7 @@ pub fn design_abcdef_hexamers(
     daspr_cfg: &DasprConfig,
 ) -> Result<AbcdefWorkflowReport, OligomerError> {
     validate_config(config)?;
-    resolve_daspr_binary(daspr_cfg)?;
+    resolve_daspr_available(daspr_cfg)?;
 
     let owned_surrogate;
     let model = match surrogate {

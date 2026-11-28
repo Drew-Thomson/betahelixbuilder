@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bundle::{build_bundle, bundle_target_sequences};
 use crate::design::{DesignError, PairSurrogateModel, residue_formal_charge};
-use crate::energy::{BudeForceField, EnergyOptions, ScoredStructure, evaluate_bundle, internal_energy};
+use crate::energy::{BudeForceField, EnergyOptions, evaluate_bundle, internal_energy};
 use crate::geometry::build_beta_helix;
 use crate::input::{
     BundleSpec, CCap, CanonicalResidue, Chirality, HelixParams, HelixPlacementParams, NCap,
@@ -32,7 +32,9 @@ use crate::optimization::{
     optimize_bundle,
 };
 use crate::probe::{AnchorParity, CHEM_GROUP_ORDER, ProbeConfig, probe_pair_interactions};
-use crate::sidechain::{DasprConfig, pack_bundle, pack_chain, resolve_daspr_binary};
+use crate::sidechain::{
+    DasprConfig, pack_bundle_to_structure, pack_chain_to_structure, resolve_daspr_available,
+};
 
 pub(crate) const POLAR_EXTERIOR: [CanonicalResidue; 9] = [
     CanonicalResidue::Gln,
@@ -863,12 +865,8 @@ pub(crate) fn score_monomer_right_left_3d(
         .map_err(|e| OligomerError::Evaluation(e.to_string()))?;
     let l_chain = build_beta_helix(&bb, decoy_params, 'A')
         .map_err(|e| OligomerError::Evaluation(e.to_string()))?;
-    let r_pdb = pack_chain(&r_chain, seq, daspr_cfg)?;
-    let l_pdb = pack_chain(&l_chain, seq, daspr_cfg)?;
-    let r_st = ScoredStructure::from_pdb_str(&r_pdb)
-        .map_err(|e| OligomerError::Evaluation(e.to_string()))?;
-    let l_st = ScoredStructure::from_pdb_str(&l_pdb)
-        .map_err(|e| OligomerError::Evaluation(e.to_string()))?;
+    let r_st = pack_chain_to_structure(&r_chain, seq, daspr_cfg)?;
+    let l_st = pack_chain_to_structure(&l_chain, seq, daspr_cfg)?;
     Ok((
         internal_energy(&r_st, ff, energy_opts).total,
         internal_energy(&l_st, ff, energy_opts).total,
@@ -947,8 +945,7 @@ fn coarse_screen_oligomer(
                 return None;
             }
             let seqs = bundle_target_sequences(&spec).ok()?;
-            let packed = pack_bundle(&bundle, &seqs, daspr_cfg).ok()?;
-            let st = ScoredStructure::from_pdb_str(&packed).ok()?;
+            let st = pack_bundle_to_structure(&bundle, &seqs, daspr_cfg).ok()?;
             let rep = evaluate_bundle(&st, ff, energy_opts);
             Some((r, p, rep.internal.total))
         })
@@ -1163,6 +1160,7 @@ fn run_workflow_inner(
                     seed: config.seed ^ ((cand_id as u64 * 97) + s_idx as u64),
                     threads: config.threads,
                     store_history: false,
+                    ..DeConfig::default()
                 },
                 helices: vec![OptHelixSpec {
                     sequence: seq_with_caps.clone(),
@@ -1177,6 +1175,7 @@ fn run_workflow_inner(
                     minor_params: config.target_params.clone(),
                     chain_id: None,
                 }],
+                ..OptimizeSpec::default()
             };
 
             let opt_res = optimize_bundle(&opt_spec, ff, energy_opts, daspr_cfg)
@@ -1293,7 +1292,7 @@ pub fn design_oligomers(
     daspr_cfg: &DasprConfig,
 ) -> Result<OligomerWorkflowReport, OligomerError> {
     validate_config(config)?;
-    resolve_daspr_binary(daspr_cfg)?;
+    resolve_daspr_available(daspr_cfg)?;
 
     let owned_surrogate;
     let model = match surrogate {
