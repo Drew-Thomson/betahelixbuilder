@@ -1,0 +1,903 @@
+/*******************************************************************************************************************************
+This file is a part of the protein side-chain packing software FASPR
+
+Copyright (c) 2020 Xiaoqiang Huang (tommyhuangthu@foxmail.com, xiaoqiah@umich.edu)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation 
+files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, 
+modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the 
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES 
+OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE 
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR 
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+********************************************************************************************************************************/
+#include "SelfEnergy.h"
+#include <array>
+
+SelfEnergy::~SelfEnergy(){
+  bestrot.clear();
+  eTableSelf.clear();
+  conMap.clear();
+  radius.clear();
+  depth.clear();
+  atomIdx.clear();
+}
+
+void SelfEnergy::AssignConMap()
+{
+  bestrot.assign(nres,-1);
+  static const std::array<float, 256> res_rad = []() {
+    std::array<float, 256> rad{};
+    rad[(unsigned char)'G']=2.4;
+    rad[(unsigned char)'A']=rad[(unsigned char)'C']=rad[(unsigned char)'D']=rad[(unsigned char)'I']=rad[(unsigned char)'L']=rad[(unsigned char)'N']=rad[(unsigned char)'P']=rad[(unsigned char)'S']=rad[(unsigned char)'T']=rad[(unsigned char)'V']=3.2;
+    rad[(unsigned char)'a']=rad[(unsigned char)'c']=rad[(unsigned char)'d']=rad[(unsigned char)'i']=rad[(unsigned char)'l']=rad[(unsigned char)'n']=rad[(unsigned char)'p']=rad[(unsigned char)'s']=rad[(unsigned char)'t']=rad[(unsigned char)'v']=3.2;
+    rad[(unsigned char)'Q']=rad[(unsigned char)'E']=rad[(unsigned char)'H']=rad[(unsigned char)'q']=rad[(unsigned char)'e']=rad[(unsigned char)'h']=3.7;
+    rad[(unsigned char)'M']=rad[(unsigned char)'F']=rad[(unsigned char)'m']=rad[(unsigned char)'f']=4.3;
+    rad[(unsigned char)'K']=rad[(unsigned char)'k']=5.0;
+    rad[(unsigned char)'W']=rad[(unsigned char)'w']=5.3;
+    rad[(unsigned char)'Y']=rad[(unsigned char)'y']=5.7;
+    rad[(unsigned char)'R']=rad[(unsigned char)'r']=6.2;
+    return rad;
+  }();
+
+  IV1 ivtmp;
+  conMap.assign(nres,ivtmp);
+  for(int i=0;i<nres;i++){
+    if(nrots[i]<2){
+      if(nrots[i]==1){
+        bestrot[i]=0;
+      }
+      continue;
+    }
+    for(int j=0;j<nres;j++){
+      if(j==i){
+        continue;
+      }
+      int cb=(seq[j]=='G'||seq[j]=='A')?1:4;
+      if(Distance(stru[i].xyz[4],stru[j].xyz[cb])<res_rad[(unsigned char)seq[i]]+res_rad[(unsigned char)seq[j]]+RESI_DIST_CUT &&
+        Distance(stru[i].xyz[4],stru[j].xyz[cb])<Distance(stru[i].xyz[1],stru[j].xyz[1])+CACB_DIST_CUT){
+        ivtmp.push_back(j);
+      }
+    }
+    conMap[i]=ivtmp;
+    ivtmp.clear();
+  }
+}
+
+
+void SelfEnergy::SetVdwPar()
+{
+  struct VdwTables {
+    FV2 vdwpar;
+    std::array<IV1, 256> vAtomIdx;
+    FV2 rad_by_aa;
+    FV2 depth_by_aa;
+  };
+  static const VdwTables tables = []() {
+    VdwTables t;
+    FV1 vtmp(2,2.0);
+    t.vdwpar.assign(18,vtmp);//18 atom types in CHARMM19
+    t.vdwpar[ 0][0]=RADIUS_C1; t.vdwpar[ 0][1]=DEPTH_C1;//1  mainchain CA
+    t.vdwpar[ 1][0]=RADIUS_C2; t.vdwpar[ 1][1]=DEPTH_C2;//2  mainchain C
+    t.vdwpar[ 2][0]=RADIUS_C3; t.vdwpar[ 2][1]=DEPTH_C3;//3  CH1
+    t.vdwpar[ 3][0]=RADIUS_C4; t.vdwpar[ 3][1]=DEPTH_C4;//4  CH2
+    t.vdwpar[ 4][0]=RADIUS_C5; t.vdwpar[ 4][1]=DEPTH_C5;//5  CH3
+    t.vdwpar[ 5][0]=RADIUS_C6; t.vdwpar[ 5][1]=DEPTH_C6;//6  Aromatic CH1 and C (Phe/Tyr/Trp)
+    t.vdwpar[ 6][0]=RADIUS_C7; t.vdwpar[ 6][1]=DEPTH_C7;//7  CO,COO,NCNN
+    t.vdwpar[ 7][0]=RADIUS_C8; t.vdwpar[ 7][1]=DEPTH_C8;//8  Cys CB
+    t.vdwpar[ 8][0]=RADIUS_N1; t.vdwpar[ 8][1]=DEPTH_N1;//9  mainchain NH
+    t.vdwpar[ 9][0]=RADIUS_N2; t.vdwpar[ 9][1]=DEPTH_N2;//10 His/Arg/Trp NH, Asn/Gln/Arg NH2, Lys NH3
+    t.vdwpar[10][0]=RADIUS_N3; t.vdwpar[10][1]=DEPTH_N3;//11 His C=N-C
+    t.vdwpar[11][0]=RADIUS_N4; t.vdwpar[11][1]=DEPTH_N4;//12 Pro N
+    t.vdwpar[12][0]=RADIUS_O1; t.vdwpar[12][1]=DEPTH_O1;//13 mainchain O
+    t.vdwpar[13][0]=RADIUS_O2; t.vdwpar[13][1]=DEPTH_O2;//14 sidechain C=O
+    t.vdwpar[14][0]=RADIUS_O3; t.vdwpar[14][1]=DEPTH_O3;//15 sidechain COO
+    t.vdwpar[15][0]=RADIUS_O4; t.vdwpar[15][1]=DEPTH_O4;//16 Ser/Thr/Tyr OH
+    t.vdwpar[16][0]=RADIUS_S1; t.vdwpar[16][1]=DEPTH_S1;//17 Cys S
+    t.vdwpar[17][0]=RADIUS_S2; t.vdwpar[17][1]=DEPTH_S2;//18 Met S
+
+    IV1 inx(4,9);
+    inx[1]=1;inx[2]=2;inx[3]=13;t.vAtomIdx[(unsigned char)'G']=inx;//4 atoms
+    inx.push_back(5);t.vAtomIdx[(unsigned char)'A']=inx;//5 atoms
+    inx[4]=8;inx.push_back(17); t.vAtomIdx[(unsigned char)'C']=inx;//6 atoms
+    inx[4]=4;inx[5]=16; t.vAtomIdx[(unsigned char)'S']=inx;//6 atoms
+    inx[5]=4;inx.push_back(4);inx[0]=12; t.vAtomIdx[(unsigned char)'P']=inx;//7 atoms
+    inx[0]=9;inx[4]=3;inx[5]=16;inx[6]=5; t.vAtomIdx[(unsigned char)'T']=inx;//7 atoms
+    inx[5]=5; t.vAtomIdx[(unsigned char)'V']=inx;//7 atoms
+    inx[4]=4;inx[5]=4;inx[6]=18;inx.push_back(5);t.vAtomIdx[(unsigned char)'M']=inx;//8 atoms
+    inx[5]=7;inx[6]=14;inx[7]=10;  t.vAtomIdx[(unsigned char)'N']=inx;//8 atoms
+    inx[6]=15;inx[7]=15; t.vAtomIdx[(unsigned char)'D']=inx;//8 atooms
+    inx[5]=3;inx[6]=5;inx[7]=5;  t.vAtomIdx[(unsigned char)'L']=inx;//8 atoms
+    inx[4]=3;inx[5]=4; t.vAtomIdx[(unsigned char)'I']=inx;//8 atoms
+    inx[4]=4;inx[6]=7;inx[7]=14;inx.push_back(10);t.vAtomIdx[(unsigned char)'Q']=inx;//9 atoms
+    inx[7]=15;inx[8]=15; t.vAtomIdx[(unsigned char)'E']=inx;//9 atoms
+    inx[6]=4;inx[7]=4;inx[8]=10; t.vAtomIdx[(unsigned char)'K']=inx;//9 atoms
+    inx[5]=6;inx[6]=10;inx[7]=6;inx[8]=6;inx.push_back(11);t.vAtomIdx[(unsigned char)'H']=inx; //10 atoms
+    inx[5]=4;inx[6]=4;inx[7]=10;inx[8]=7;inx[9]=10;inx.push_back(10);t.vAtomIdx[(unsigned char)'R']=inx;//11 atoms
+    inx[5]=6;inx[6]=6;inx[7]=6;inx[8]=6;inx[9]=6;inx[10]=6;t.vAtomIdx[(unsigned char)'F']=inx;//11 atoms
+    inx.push_back(16);t.vAtomIdx[(unsigned char)'Y']=inx;//12 atoms
+    inx[8]=10;inx[11]=6;inx.push_back(6);inx.push_back(6);t.vAtomIdx[(unsigned char)'W']=inx;//14 atoms
+    // Preserves upstream dASPR lowercase sequence atom-type table verbatim for parity.
+    inx.push_back(5);t.vAtomIdx[(unsigned char)'a']=inx;//5 atoms
+    inx[4]=8;inx.push_back(17); t.vAtomIdx[(unsigned char)'c']=inx;//6 atoms
+    inx[4]=4;inx[5]=16; t.vAtomIdx[(unsigned char)'s']=inx;//6 atoms
+    inx[5]=4;inx.push_back(4);inx[0]=12; t.vAtomIdx[(unsigned char)'p']=inx;//7 atoms
+    inx[0]=9;inx[4]=3;inx[5]=16;inx[6]=5; t.vAtomIdx[(unsigned char)'t']=inx;//7 atoms
+    inx[5]=5; t.vAtomIdx[(unsigned char)'v']=inx;//7 atoms
+    inx[4]=4;inx[5]=4;inx[6]=18;inx.push_back(5);t.vAtomIdx[(unsigned char)'m']=inx;//8 atoms
+    inx[5]=7;inx[6]=14;inx[7]=10;  t.vAtomIdx[(unsigned char)'n']=inx;//8 atoms
+    inx[6]=15;inx[7]=15; t.vAtomIdx[(unsigned char)'d']=inx;//8 atooms
+    inx[5]=3;inx[6]=5;inx[7]=5;  t.vAtomIdx[(unsigned char)'l']=inx;//8 atoms
+    inx[4]=3;inx[5]=4; t.vAtomIdx[(unsigned char)'i']=inx;//8 atoms
+    inx[4]=4;inx[6]=7;inx[7]=14;inx.push_back(10);t.vAtomIdx[(unsigned char)'q']=inx;//9 atoms
+    inx[7]=15;inx[8]=15; t.vAtomIdx[(unsigned char)'e']=inx;//9 atoms
+    inx[6]=4;inx[7]=4;inx[8]=10; t.vAtomIdx[(unsigned char)'k']=inx;//9 atoms
+    inx[5]=6;inx[6]=10;inx[7]=6;inx[8]=6;inx.push_back(11);t.vAtomIdx[(unsigned char)'h']=inx; //10 atoms
+    inx[5]=4;inx[6]=4;inx[7]=10;inx[8]=7;inx[9]=10;inx.push_back(10);t.vAtomIdx[(unsigned char)'r']=inx;//11 atoms
+    inx[5]=6;inx[6]=6;inx[7]=6;inx[8]=6;inx[9]=6;inx[10]=6;t.vAtomIdx[(unsigned char)'f']=inx;//11 atoms
+    inx.push_back(16);t.vAtomIdx[(unsigned char)'y']=inx;//12 atoms
+    inx[8]=10;inx[11]=6;inx.push_back(6);inx.push_back(6);t.vAtomIdx[(unsigned char)'w']=inx;//14 atoms
+
+    t.rad_by_aa.resize(256);
+    t.depth_by_aa.resize(256);
+    for(int c=0;c<256;c++){
+      const IV1& ati = t.vAtomIdx[c];
+      t.rad_by_aa[c].reserve(ati.size());
+      t.depth_by_aa[c].reserve(ati.size());
+      for(size_t j=0;j<ati.size();j++){
+        t.rad_by_aa[c].push_back(t.vdwpar[ati[j]-1][0]);
+        t.depth_by_aa[c].push_back(t.vdwpar[ati[j]-1][1]);
+      }
+    }
+    return t;
+  }();
+
+  radius.reserve(nres);
+  depth.reserve(nres);
+  atomIdx.reserve(nres);
+  for(int i=0;i<nres;i++){
+    unsigned char c = static_cast<unsigned char>(seq[i]);
+    radius.push_back(tables.rad_by_aa[c]);
+    depth.push_back(tables.depth_by_aa[c]);
+    atomIdx.push_back(tables.vAtomIdx[c]);
+  }
+}
+
+float SelfEnergy::VDWType(int a,int b,float rij,float dist)
+{
+  int i1=a,i2=b;
+  if(i1>i2) swap(i1,i2);
+  if(i1==9 && (i2==11 || i2==13 || i2==14 || i2==15 || i2==16)){
+    if(dist>MIN_HBOND_DIST && dist<MAX_HBOND_DIST){
+      return OPT_HBOND_DIST;
+    }
+  }
+  else if(i1==10 && (i2==11 || i2==13 || i2==14 || i2==15 || i2==16)){
+    if(dist>MIN_HBOND_DIST && dist<MAX_HBOND_DIST){
+      return OPT_HBOND_DIST;
+    }
+  }
+  else if(i1==11 && i2==16){
+    if(dist>MIN_HBOND_DIST && dist<MAX_HBOND_DIST){
+      return OPT_HBOND_DIST;
+    }
+  }
+  else if((i1==13 || i1==14 || i1==15) && i2==16){
+    if(dist>MIN_HBOND_DIST && dist<MAX_HBOND_DIST){
+      return OPT_HBOND_DIST;
+    }
+  }
+  else if(i1==16 && i2==16){
+    if(dist>MIN_HBOND_DIST && dist<MAX_HBOND_DIST){
+      return OPT_HBOND_DIST;
+    }
+  }
+  else if(i1==17 && i2==17){//disulfide bond
+    if(dist>MIN_SSBOND_DIST && dist<MAX_SSBOND_DIST){
+      return OPT_SSBOND_DIST;
+    }
+  }
+  return rij;
+}
+
+
+
+//dstar=dij/rij
+float SelfEnergy::VDWEnergyAtomAndAtom(float dstar,float eij)
+{
+  if(dstar>DSTAR_MAX_CUT) return 0.;
+  else if(dstar>1){
+    double energy = 4*eij*(pow(1/dstar,12)-pow(1/dstar,6));
+    return energy;
+  }
+  else if(dstar>DSTAR_MIN_CUT){
+    return VDW_REP_CUT*(dstar-1)/(DSTAR_MIN_CUT-1);
+  }
+  else{
+    return VDW_REP_CUT;
+  }
+}
+
+float SelfEnergy::HbondEnergyAtomAndAtom(FV1 &DBxyz,FV1 &Dxyz,FV1 &Axyz,FV1 &ABxyz,float Dangle,float Aangle){
+  float dist=Distance(Dxyz,Axyz);
+  if(dist>MAX_HBOND_DIST || dist<MIN_HBOND_DIST) return 0.;
+  float theta=Angle(DBxyz,Dxyz,Axyz);
+  if(theta<MIN_HBOND_THETA) return 0.;
+  float phi=Angle(Dxyz,Axyz,ABxyz);
+  if(phi<MIN_HBOND_PHI) return 0.;
+  float fdist=5.*pow(OPT_HBOND_DIST/dist,12)-6.*pow(OPT_HBOND_DIST/dist,10);
+  float ftheta=cos((theta-Dangle)*DEG2RAD)*cos((theta-Dangle)*DEG2RAD);
+  float fphi=cos((phi-Aangle)*DEG2RAD)*cos((phi-Aangle)*DEG2RAD);
+  float energy = fdist*ftheta*fphi;
+  energy *= WGT_HBOND;
+  if(energy>0.) energy=0.;
+  return energy;
+}
+
+float SelfEnergy::SSbondEnergyAtomAndAtom(FV1 &CA1xyz,FV1 &CB1xyz,FV1 &SG1xyz,FV1 &SG2xyz,FV1 &CB2xyz,FV1 &CA2xyz){
+  float dist=Distance(SG1xyz,SG2xyz);
+  if(dist>MAX_SSBOND_DIST || dist<MIN_SSBOND_DIST) return 0.;
+  float ang1=Angle(CB1xyz,SG1xyz,SG2xyz);
+  if(ang1>MAX_SSBOND_ANGL || ang1<MIN_SSBOND_ANGL) return 0;
+  float ang2=Angle(CB2xyz,SG2xyz,SG1xyz);
+  if(ang2>MAX_SSBOND_ANGL || ang2<MIN_SSBOND_ANGL) return 0.;
+  float torsion1=Dihedral(CB1xyz,SG1xyz,SG2xyz,CB2xyz);
+  float energy=100.*(dist-OPT_SSBOND_DIST)*(dist-OPT_SSBOND_DIST)-4.
+    +0.01*(ang1-OPT_SSBOND_ANGL)*(ang1-OPT_SSBOND_ANGL)-2.
+    +0.01*(ang2-OPT_SSBOND_ANGL)*(ang2-OPT_SSBOND_ANGL)-2.
+    +2.*cos(2.*torsion1*DEG2RAD);
+  energy *= WGT_SSBOND;
+  if(energy>0.) energy=0.;
+  return energy;
+}
+
+
+float SelfEnergy::RotamerPreferenceEnergy(int site,int rot)
+{
+  float elib=-1.*log(probRot[site][rot]/maxProb[site]);
+  if(elib>5.){
+    elib=5.;
+  }
+  return wRotlib[seq[site]]*elib;
+}
+
+float SelfEnergy::EnergyPolarSidechainAndBackbone(int site1,int rot1,int site2){
+  float energy=0.;
+  if(site1-site2<=1 && site1-site2>=-1) return energy;
+  if(seq[site1]=='D'||seq[site1]=='d'){
+    energy = HbondEnergyAtomAndAtom(stru[site2].xyz[1],stru[site2].xyz[0],sc[site1][rot1][1],sc[site1][rot1][0],120.,120.)+
+      HbondEnergyAtomAndAtom(stru[site2].xyz[1],stru[site2].xyz[0],sc[site1][rot1][2],sc[site1][rot1][0],120.,120.);
+  }
+  else if(seq[site1]=='E'||seq[site1]=='e'){
+    energy = HbondEnergyAtomAndAtom(stru[site2].xyz[1],stru[site2].xyz[0],sc[site1][rot1][2],sc[site1][rot1][1],120.,120.)+
+      HbondEnergyAtomAndAtom(stru[site2].xyz[1],stru[site2].xyz[0],sc[site1][rot1][3],sc[site1][rot1][1],120.,120.);
+  }
+  else if(seq[site1]=='K'||seq[site1]=='k'){
+    energy = HbondEnergyAtomAndAtom(sc[site1][rot1][2],sc[site1][rot1][3],stru[site2].xyz[3],stru[site2].xyz[2],109.5,120.);
+  }
+  else if(seq[site1]=='R'||seq[site1]=='r'){
+    energy = HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][4],stru[site2].xyz[3],stru[site2].xyz[2],120.,120.)+
+      HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][5],stru[site2].xyz[3],stru[site2].xyz[2],120.,120.)+
+      HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][2],stru[site2].xyz[3],stru[site2].xyz[2],120.,120.);
+  }
+  else if(seq[site1]=='W'||seq[site1]=='w'){
+    energy = HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],stru[site2].xyz[3],stru[site2].xyz[2],120.,120.);
+  }
+  else if(seq[site1]=='H'||seq[site1]=='h'){
+    energy = HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][1],stru[site2].xyz[3],stru[site2].xyz[2],120.,120.)+
+      HbondEnergyAtomAndAtom(stru[site2].xyz[1],stru[site2].xyz[0],sc[site1][rot1][4],sc[site1][rot1][2],120.,120.);
+  }
+  else if(seq[site1]=='N'||seq[site1]=='n'){
+    energy = HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][2],stru[site2].xyz[3],stru[site2].xyz[2],120.,120.)+
+      HbondEnergyAtomAndAtom(stru[site2].xyz[1],stru[site2].xyz[0],sc[site1][rot1][1],sc[site1][rot1][0],120.,120.);
+  }
+  else if(seq[site1]=='Q'||seq[site1]=='q'){
+    energy = HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],stru[site2].xyz[3],stru[site2].xyz[2],120.,120.)+
+      HbondEnergyAtomAndAtom(stru[site2].xyz[1],stru[site2].xyz[0],sc[site1][rot1][2],sc[site1][rot1][1],120.,120.);
+  }
+  else if(seq[site1]=='S'||seq[site1]=='s'){
+    energy = HbondEnergyAtomAndAtom(stru[site1].xyz[4],sc[site1][rot1][0],stru[site2].xyz[3],stru[site2].xyz[2],109.5,120.)+
+      HbondEnergyAtomAndAtom(stru[site2].xyz[1],stru[site2].xyz[0],sc[site1][rot1][0],stru[site1].xyz[4],120.,109.5);
+  }
+  else if(seq[site1]=='T'||seq[site1]=='t'){
+    energy = HbondEnergyAtomAndAtom(stru[site1].xyz[4],sc[site1][rot1][0],stru[site2].xyz[3],stru[site2].xyz[2],109.5,120.)+
+      HbondEnergyAtomAndAtom(stru[site2].xyz[1],stru[site2].xyz[0],sc[site1][rot1][0],stru[site1].xyz[4],120.,109.5);
+  }
+  else if(seq[site1]=='Y'||seq[site1]=='y'){
+    energy = HbondEnergyAtomAndAtom(sc[site1][rot1][5],sc[site1][rot1][6],stru[site2].xyz[3],stru[site2].xyz[2],120.,120.)+
+      HbondEnergyAtomAndAtom(stru[site2].xyz[1],stru[site2].xyz[0],sc[site1][rot1][6],sc[site1][rot1][5],120.,120.);
+  }
+  return energy;
+}
+
+
+float SelfEnergy::EnergyPolarSidechainAndSidechain(int site1,int rot1,int site2,int rot2){
+  float energy=0.;
+  if(seq[site1]=='C'||seq[site1]=='c'){
+    if(seq[site2]=='C'||seq[site2]=='c'){
+      energy = SSbondEnergyAtomAndAtom(stru[site1].xyz[1],stru[site1].xyz[4],sc[site1][rot1][0],sc[site2][rot2][0],stru[site2].xyz[4],stru[site2].xyz[1]);
+    }
+  }
+  else if(seq[site1]=='D'||seq[site1]=='d'){
+    if(seq[site2]=='K'||seq[site2]=='k'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][2],sc[site2][rot2][3],sc[site1][rot1][1],sc[site1][rot1][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][2],sc[site2][rot2][3],sc[site1][rot1][2],sc[site1][rot1][0],120.,120.);
+    }
+    else if(seq[site2]=='R'||seq[site2]=='r'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][4],sc[site1][rot1][1],sc[site1][rot1][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][4],sc[site1][rot1][2],sc[site1][rot1][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][5],sc[site1][rot1][1],sc[site1][rot1][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][5],sc[site1][rot1][2],sc[site1][rot1][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][2],sc[site1][rot1][1],sc[site1][rot1][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][2],sc[site1][rot1][2],sc[site1][rot1][0],120.,120.);
+    }
+    else if(seq[site2]=='W'||seq[site2]=='w'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][1],sc[site1][rot1][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][2],sc[site1][rot1][0],120.,120.);
+    }
+    else if(seq[site2]=='H'||seq[site2]=='h'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][1],sc[site1][rot1][1],sc[site1][rot1][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][1],sc[site1][rot1][2],sc[site1][rot1][0],120.,120.);
+    }
+    else if(seq[site2]=='N'||seq[site2]=='n'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][2],sc[site1][rot1][1],sc[site1][rot1][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][2],sc[site1][rot1][2],sc[site1][rot1][0],120.,120.);
+    }
+    else if(seq[site2]=='Q'||seq[site2]=='q'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][1],sc[site1][rot1][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][2],sc[site1][rot1][0],120.,120.);
+    }
+    else if(seq[site2]=='S'||seq[site2]=='s'){
+      energy = HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][1],sc[site1][rot1][0],109.5,120.)+
+        HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][2],sc[site1][rot1][0],109.5,120.);
+    }
+    else if(seq[site2]=='T'||seq[site2]=='t'){
+      energy = HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][1],sc[site1][rot1][0],109.5,120.)+
+        HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][2],sc[site1][rot1][0],109.5,120.);
+    }
+    else if(seq[site2]=='Y'||seq[site2]=='y'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][5],sc[site2][rot2][6],sc[site1][rot1][1],sc[site1][rot1][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][5],sc[site2][rot2][6],sc[site1][rot1][2],sc[site1][rot1][0],120.,120.);
+    }
+  }
+  else if(seq[site1]=='E'||seq[site1]=='e'){
+    if(seq[site2]=='K'||seq[site2]=='k'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][2],sc[site2][rot2][3],sc[site1][rot1][2],sc[site1][rot1][1],109.5,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][2],sc[site2][rot2][3],sc[site1][rot1][3],sc[site1][rot1][1],109.5,120.);
+    }
+    else if(seq[site2]=='R'||seq[site2]=='r'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][4],sc[site1][rot1][2],sc[site1][rot1][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][4],sc[site1][rot1][3],sc[site1][rot1][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][5],sc[site1][rot1][2],sc[site1][rot1][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][5],sc[site1][rot1][3],sc[site1][rot1][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][2],sc[site1][rot1][2],sc[site1][rot1][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][2],sc[site1][rot1][3],sc[site1][rot1][1],120.,120.);
+    }
+    else if(seq[site2]=='W'||seq[site2]=='w'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][2],sc[site1][rot1][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][3],sc[site1][rot1][1],120.,120.);
+    }
+    else if(seq[site2]=='H'||seq[site2]=='h'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][1],sc[site1][rot1][2],sc[site1][rot1][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][1],sc[site1][rot1][3],sc[site1][rot1][1],120.,120.);
+    }
+    else if(seq[site2]=='N'||seq[site2]=='n'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][2],sc[site1][rot1][2],sc[site1][rot1][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][2],sc[site1][rot1][3],sc[site1][rot1][1],120.,120.);
+    }
+    else if(seq[site2]=='Q'||seq[site2]=='q'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][2],sc[site1][rot1][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][3],sc[site1][rot1][1],120.,120.);
+    }
+    else if(seq[site2]=='S'||seq[site2]=='s'){
+      energy = HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][2],sc[site1][rot1][1],109.5,120.)+
+        HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][3],sc[site1][rot1][1],109.5,120.);
+    }
+    else if(seq[site2]=='T'||seq[site2]=='t'){
+      energy = HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][2],sc[site1][rot1][1],109.5,120.)+
+        HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][3],sc[site1][rot1][1],109.5,120.);
+    }
+    else if(seq[site2]=='Y'||seq[site2]=='y'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][5],sc[site2][rot2][6],sc[site1][rot1][2],sc[site1][rot1][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][5],sc[site2][rot2][6],sc[site1][rot1][3],sc[site1][rot1][1],120.,120.);
+    }
+  }
+  else if(seq[site1]=='K'||seq[site1]=='k'){
+    if(seq[site2]=='D'||seq[site2]=='d'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][2],sc[site1][rot1][3],sc[site2][rot2][1],sc[site2][rot2][0],109.5,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][2],sc[site1][rot1][3],sc[site2][rot2][2],sc[site2][rot2][0],109.5,120.);
+    }
+    else if(seq[site2]=='E'||seq[site2]=='e'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][2],sc[site1][rot1][3],sc[site2][rot2][2],sc[site2][rot2][1],109.5,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][2],sc[site1][rot1][3],sc[site2][rot2][3],sc[site2][rot2][1],109.5,120.);
+    }
+    else if(seq[site2]=='H'||seq[site2]=='h'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][2],sc[site1][rot1][3],sc[site2][rot2][4],sc[site2][rot2][2],109.5,120.);
+    }
+    else if(seq[site2]=='N'||seq[site2]=='n'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][2],sc[site1][rot1][3],sc[site2][rot2][1],sc[site2][rot2][0],109.5,120.);
+    }
+    else if(seq[site2]=='Q'||seq[site2]=='q'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][2],sc[site1][rot1][3],sc[site2][rot2][2],sc[site2][rot2][1],109.5,120.);
+    }
+    else if(seq[site2]=='S'||seq[site2]=='s'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][2],sc[site1][rot1][3],sc[site2][rot2][0],stru[site2].xyz[4],109.5,109.5);
+    }
+    else if(seq[site2]=='T'||seq[site2]=='t'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][2],sc[site1][rot1][3],sc[site2][rot2][0],stru[site2].xyz[4],109.5,109.5);
+    }
+    else if(seq[site2]=='Y'||seq[site2]=='y'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][2],sc[site1][rot1][3],sc[site2][rot2][6],sc[site2][rot2][5],109.5,120.);
+    }
+  }
+  else if(seq[site1]=='R'||seq[site1]=='r'){
+    if(seq[site2]=='D'||seq[site2]=='d'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][4],sc[site2][rot2][1],sc[site2][rot2][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][4],sc[site2][rot2][2],sc[site2][rot2][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][5],sc[site2][rot2][1],sc[site2][rot2][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][5],sc[site2][rot2][2],sc[site2][rot2][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][2],sc[site2][rot2][1],sc[site2][rot2][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][2],sc[site2][rot2][2],sc[site2][rot2][0],120.,120.);
+    }
+    else if(seq[site2]=='E'||seq[site2]=='e'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][4],sc[site2][rot2][2],sc[site2][rot2][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][4],sc[site2][rot2][3],sc[site2][rot2][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][5],sc[site2][rot2][2],sc[site2][rot2][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][5],sc[site2][rot2][3],sc[site2][rot2][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][2],sc[site2][rot2][2],sc[site2][rot2][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][2],sc[site2][rot2][3],sc[site2][rot2][1],120.,120.);
+    }
+    else if(seq[site2]=='H'||seq[site2]=='h'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][4],sc[site2][rot2][4],sc[site2][rot2][2],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][5],sc[site2][rot2][4],sc[site2][rot2][2],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][2],sc[site2][rot2][4],sc[site2][rot2][2],120.,120.);
+    }
+    else if(seq[site2]=='N'||seq[site2]=='n'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][4],sc[site2][rot2][2],sc[site2][rot2][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][5],sc[site2][rot2][2],sc[site2][rot2][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][2],sc[site2][rot2][2],sc[site2][rot2][0],120.,120.);
+    }
+    else if(seq[site2]=='Q'||seq[site2]=='q'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][4],sc[site2][rot2][3],sc[site2][rot2][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][5],sc[site2][rot2][3],sc[site2][rot2][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][2],sc[site2][rot2][3],sc[site2][rot2][1],120.,120.);
+    }
+    else if(seq[site2]=='S'||seq[site2]=='s'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][4],sc[site2][rot2][0],stru[site2].xyz[4],120.,109.5)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][5],sc[site2][rot2][0],stru[site2].xyz[4],120.,109.5)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][2],sc[site2][rot2][0],stru[site2].xyz[4],120.,109.5);
+    }
+    else if(seq[site2]=='T'||seq[site2]=='t'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][4],sc[site2][rot2][0],stru[site2].xyz[4],120.,109.5)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][5],sc[site2][rot2][0],stru[site2].xyz[4],120.,109.5)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][2],sc[site2][rot2][0],stru[site2].xyz[4],120.,109.5);
+    }
+    else if(seq[site2]=='Y'||seq[site2]=='y'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][4],sc[site2][rot2][6],sc[site2][rot2][5],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][3],sc[site1][rot1][5],sc[site2][rot2][6],sc[site2][rot2][5],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][2],sc[site2][rot2][6],sc[site2][rot2][5],120.,120.);
+    }
+  }
+  else if(seq[site1]=='W'||seq[site1]=='w'){
+    if(seq[site2]=='D'||seq[site2]=='d'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][1],sc[site2][rot2][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][2],sc[site2][rot2][0],120.,120.);
+    }
+    else if(seq[site2]=='E'||seq[site2]=='e'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][2],sc[site2][rot2][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][3],sc[site2][rot2][1],120.,120.);
+    }
+    else if(seq[site2]=='H'||seq[site2]=='h'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][4],sc[site2][rot2][2],120.,120.);
+    }
+    else if(seq[site2]=='N'||seq[site2]=='n'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][2],sc[site2][rot2][0],120.,120.);
+    }
+    else if(seq[site2]=='Q'||seq[site2]=='q'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][3],sc[site2][rot2][1],120.,120.);
+    }
+    else if(seq[site2]=='S'||seq[site2]=='s'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][0],stru[site2].xyz[4],120.,109.5);
+    }
+    else if(seq[site2]=='T'||seq[site2]=='t'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][0],stru[site2].xyz[4],120.,109.5);
+    }
+    else if(seq[site2]=='Y'||seq[site2]=='y'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][6],sc[site2][rot2][5],120.,120.);
+    }
+  }
+  else if(seq[site1]=='H'||seq[site1]=='h'){
+    if(seq[site2]=='D'||seq[site2]=='d'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][1],sc[site2][rot2][1],sc[site2][rot2][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][1],sc[site2][rot2][2],sc[site2][rot2][0],120.,120.);
+    }
+    else if(seq[site2]=='E'||seq[site2]=='e'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][1],sc[site2][rot2][2],sc[site2][rot2][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][1],sc[site2][rot2][3],sc[site2][rot2][1],120.,120.);
+    }
+    else if(seq[site2]=='K'||seq[site2]=='k'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][2],sc[site2][rot2][3],sc[site1][rot1][4],sc[site1][rot1][2],109.5,120.);
+    }
+    else if(seq[site2]=='R'||seq[site2]=='r'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][4],sc[site1][rot1][4],sc[site1][rot1][2],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][5],sc[site1][rot1][4],sc[site1][rot1][2],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][2],sc[site1][rot1][4],sc[site1][rot1][2],120.,120.);
+    }
+    else if(seq[site2]=='W'||seq[site2]=='w'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][1],sc[site1][rot1][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][2],sc[site1][rot1][0],120.,120.);
+    }
+    else if(seq[site2]=='H'||seq[site2]=='h'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][1],sc[site2][rot2][4],sc[site2][rot2][2],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][1],sc[site1][rot1][4],sc[site1][rot1][2],120.,120.);
+    }
+    else if(seq[site2]=='N'||seq[site2]=='n'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][1],sc[site2][rot2][1],sc[site2][rot2][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][2],sc[site1][rot1][4],sc[site1][rot1][2],120.,120.);
+    }
+    else if(seq[site2]=='Q'||seq[site2]=='q'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][1],sc[site2][rot2][2],sc[site2][rot2][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][4],sc[site1][rot1][2],120.,120.);
+    }
+    else if(seq[site2]=='S'||seq[site2]=='s'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][1],sc[site2][rot2][0],stru[site2].xyz[4],120.,109.5)+
+        HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][4],sc[site1][rot1][2],120.,109.5);
+    }
+    else if(seq[site2]=='T'||seq[site2]=='t'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][1],sc[site2][rot2][0],stru[site2].xyz[4],120.,109.5)+
+        HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][4],sc[site1][rot1][2],120.,109.5);
+    }
+    else if(seq[site2]=='Y'||seq[site2]=='y'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][1],sc[site2][rot2][6],sc[site2][rot2][5],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][5],sc[site2][rot2][6],sc[site1][rot1][4],sc[site1][rot1][2],120.,120.);
+    }
+  }
+  else if(seq[site1]=='N'||seq[site1]=='n'){
+    if(seq[site2]=='D'||seq[site2]=='d'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][2],sc[site2][rot2][1],sc[site2][rot2][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][2],sc[site2][rot2][2],sc[site2][rot2][0],120.,120.);
+    }
+    else if(seq[site2]=='E'||seq[site2]=='e'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][2],sc[site2][rot2][2],sc[site2][rot2][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][2],sc[site2][rot2][3],sc[site2][rot2][1],120.,120.);
+    }
+    else if(seq[site2]=='K'||seq[site2]=='k'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][2],sc[site2][rot2][3],sc[site1][rot1][1],sc[site1][rot1][0],109.5,120.);
+    }
+    else if(seq[site2]=='R'||seq[site2]=='r'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][4],sc[site1][rot1][1],sc[site1][rot1][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][5],sc[site1][rot1][1],sc[site1][rot1][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][2],sc[site1][rot1][1],sc[site1][rot1][0],120.,120.);
+    }
+    else if(seq[site2]=='W'||seq[site2]=='w'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][1],sc[site1][rot1][0],120.,120.);
+    }
+    else if(seq[site2]=='H'||seq[site2]=='h'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][1],sc[site1][rot1][1],sc[site1][rot1][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][2],sc[site2][rot2][4],sc[site2][rot2][2],120.,120.);
+    }
+    else if(seq[site2]=='N'||seq[site2]=='n'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][2],sc[site1][rot1][1],sc[site1][rot1][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][2],sc[site2][rot2][1],sc[site2][rot2][0],120.,120.);
+    }
+    else if(seq[site2]=='Q'||seq[site2]=='q'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][1],sc[site1][rot1][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][2],sc[site2][rot2][2],sc[site2][rot2][1],120.,120.);
+    }
+    else if(seq[site2]=='S'||seq[site2]=='s'){
+      energy = HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][1],sc[site1][rot1][0],109.5,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][2],sc[site2][rot2][0],stru[site2].xyz[4],120.,109.5);
+    }
+    else if(seq[site2]=='T'||seq[site2]=='t'){
+      energy = HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][1],sc[site1][rot1][0],109.5,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][2],sc[site2][rot2][0],stru[site2].xyz[4],120.,109.5);
+    }
+    else if(seq[site2]=='Y'||seq[site2]=='y'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][5],sc[site2][rot2][6],sc[site1][rot1][1],sc[site1][rot1][0],109.5,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][0],sc[site1][rot1][2],sc[site2][rot2][6],sc[site2][rot2][5],120.,120.);
+    }
+  }
+  else if(seq[site1]=='Q'||seq[site1]=='q'){
+    if(seq[site2]=='D'||seq[site2]=='d'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][1],sc[site2][rot2][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][2],sc[site2][rot2][0],120.,120.);
+    }
+    else if(seq[site2]=='E'||seq[site2]=='e'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][2],sc[site2][rot2][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][3],sc[site2][rot2][1],120.,120.);
+    }
+    else if(seq[site2]=='K'||seq[site2]=='k'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][2],sc[site2][rot2][3],sc[site1][rot1][2],sc[site1][rot1][1],109.5,120.);
+    }
+    else if(seq[site2]=='R'||seq[site2]=='r'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][4],sc[site1][rot1][2],sc[site1][rot1][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][5],sc[site1][rot1][2],sc[site1][rot1][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][2],sc[site1][rot1][2],sc[site1][rot1][1],120.,120.);
+    }
+    else if(seq[site2]=='W'||seq[site2]=='w'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][2],sc[site1][rot1][1],120.,120.);
+    }
+    else if(seq[site2]=='H'||seq[site2]=='h'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][1],sc[site1][rot1][2],sc[site1][rot1][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][4],sc[site2][rot2][2],120.,120.);
+    }
+    else if(seq[site2]=='N'||seq[site2]=='n'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][2],sc[site1][rot1][2],sc[site1][rot1][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][1],sc[site2][rot2][0],120.,120.);
+    }
+    else if(seq[site2]=='Q'||seq[site2]=='q'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][2],sc[site1][rot1][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][2],sc[site2][rot2][1],120.,120.);
+    }
+    else if(seq[site2]=='S'||seq[site2]=='s'){
+      energy = HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][2],sc[site1][rot1][1],109.5,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][0],stru[site2].xyz[4],120.,109.5);
+    }
+    else if(seq[site2]=='T'||seq[site2]=='t'){
+      energy = HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][2],sc[site1][rot1][1],109.5,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][0],stru[site2].xyz[4],120.,109.5);
+    }
+    else if(seq[site2]=='Y'||seq[site2]=='y'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][5],sc[site2][rot2][6],sc[site1][rot1][2],sc[site1][rot1][1],109.5,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][1],sc[site1][rot1][3],sc[site2][rot2][6],sc[site2][rot2][5],120.,120.);
+    }
+  }
+  else if(seq[site1]=='S'||seq[site1]=='s'){
+    if(seq[site2]=='D'||seq[site2]=='d'){
+      energy = HbondEnergyAtomAndAtom(stru[site1].xyz[4],sc[site1][rot1][0],sc[site2][rot2][1],sc[site2][rot2][0],120.,120.)+
+        HbondEnergyAtomAndAtom(stru[site1].xyz[4],sc[site1][rot1][0],sc[site2][rot2][2],sc[site2][rot2][0],120.,120.);
+    }
+    else if(seq[site2]=='E'||seq[site2]=='e'){
+      energy = HbondEnergyAtomAndAtom(stru[site1].xyz[4],sc[site1][rot1][0],sc[site2][rot2][2],sc[site2][rot2][1],120.,120.)+
+        HbondEnergyAtomAndAtom(stru[site1].xyz[4],sc[site1][rot1][0],sc[site2][rot2][3],sc[site2][rot2][1],120.,120.);
+    }
+    else if(seq[site2]=='K'||seq[site2]=='k'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][2],sc[site2][rot2][3],sc[site1][rot1][0],stru[site1].xyz[4],109.5,109.5);
+    }
+    else if(seq[site2]=='R'||seq[site2]=='r'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][4],sc[site1][rot1][0],stru[site1].xyz[4],120.,109.5)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][5],sc[site1][rot1][0],stru[site1].xyz[4],120.,109.5)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][2],sc[site1][rot1][0],stru[site1].xyz[4],120.,109.5);
+    }
+    else if(seq[site2]=='W'||seq[site2]=='w'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][0],stru[site1].xyz[4],120.,109.5);
+    }
+    else if(seq[site2]=='H'||seq[site2]=='h'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][1],sc[site1][rot1][0],stru[site1].xyz[4],120.,109.5)+
+        HbondEnergyAtomAndAtom(stru[site1].xyz[4],sc[site1][rot1][0],sc[site2][rot2][4],sc[site2][rot2][2],109.5,120.);
+    }
+    else if(seq[site2]=='N'||seq[site2]=='n'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][2],sc[site1][rot1][0],stru[site1].xyz[4],120.,109.5)+
+        HbondEnergyAtomAndAtom(stru[site1].xyz[4],sc[site1][rot1][0],sc[site2][rot2][1],sc[site2][rot2][0],109.5,120.);
+    }
+    else if(seq[site2]=='Q'||seq[site2]=='q'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][0],stru[site1].xyz[4],120.,109.5)+
+        HbondEnergyAtomAndAtom(stru[site1].xyz[4],sc[site1][rot1][0],sc[site2][rot2][2],sc[site2][rot2][1],109.5,120.);
+    }
+    else if(seq[site2]=='S'||seq[site2]=='s'){
+      energy = HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][0],stru[site1].xyz[4],109.5,109.5);
+    }
+    else if(seq[site2]=='T'||seq[site2]=='t'){
+      energy = HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][0],stru[site1].xyz[4],109.5,109.5);
+    }
+    else if(seq[site2]=='Y'||seq[site2]=='y'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][5],sc[site2][rot2][6],sc[site1][rot1][0],stru[site1].xyz[4],120.0,109.5);
+    }
+  }
+  else if(seq[site1]=='T'||seq[site1]=='t'){
+    if(seq[site2]=='D'||seq[site2]=='d'){
+      energy = HbondEnergyAtomAndAtom(stru[site1].xyz[4],sc[site1][rot1][0],sc[site2][rot2][1],sc[site2][rot2][0],120.,120.)+
+        HbondEnergyAtomAndAtom(stru[site1].xyz[4],sc[site1][rot1][0],sc[site2][rot2][2],sc[site2][rot2][0],120.,120.);
+    }
+    else if(seq[site2]=='E'||seq[site2]=='e'){
+      energy = HbondEnergyAtomAndAtom(stru[site1].xyz[4],sc[site1][rot1][0],sc[site2][rot2][2],sc[site2][rot2][1],120.,120.)+
+        HbondEnergyAtomAndAtom(stru[site1].xyz[4],sc[site1][rot1][0],sc[site2][rot2][3],sc[site2][rot2][1],120.,120.);
+    }
+    else if(seq[site2]=='K'||seq[site2]=='k'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][2],sc[site2][rot2][3],sc[site1][rot1][0],stru[site1].xyz[4],109.5,109.5);
+    }
+    else if(seq[site2]=='R'||seq[site2]=='r'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][4],sc[site1][rot1][0],stru[site1].xyz[4],120.,109.5)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][5],sc[site1][rot1][0],stru[site1].xyz[4],120.,109.5)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][2],sc[site1][rot1][0],stru[site1].xyz[4],120.,109.5);
+    }
+    else if(seq[site2]=='W'||seq[site2]=='w'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][0],stru[site1].xyz[4],120.,109.5);
+    }
+    else if(seq[site2]=='H'||seq[site2]=='h'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][1],sc[site1][rot1][0],stru[site1].xyz[4],120.,109.5)+
+        HbondEnergyAtomAndAtom(stru[site1].xyz[4],sc[site1][rot1][0],sc[site2][rot2][4],sc[site2][rot2][2],109.5,120.);
+    }
+    else if(seq[site2]=='N'||seq[site2]=='n'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][2],sc[site1][rot1][0],stru[site1].xyz[4],120.,109.5)+
+        HbondEnergyAtomAndAtom(stru[site1].xyz[4],sc[site1][rot1][0],sc[site2][rot2][1],sc[site2][rot2][0],109.5,120.);
+    }
+    else if(seq[site2]=='Q'||seq[site2]=='q'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][0],stru[site1].xyz[4],120.,109.5)+
+        HbondEnergyAtomAndAtom(stru[site1].xyz[4],sc[site1][rot1][0],sc[site2][rot2][2],sc[site2][rot2][1],109.5,120.);
+    }
+    else if(seq[site2]=='S'||seq[site2]=='s'){
+      energy = HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][0],stru[site1].xyz[4],109.5,109.5);
+    }
+    else if(seq[site2]=='T'||seq[site2]=='t'){
+      energy = HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][0],stru[site1].xyz[4],109.5,109.5);
+    }
+    else if(seq[site2]=='Y'||seq[site2]=='y'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][5],sc[site2][rot2][6],sc[site1][rot1][0],stru[site1].xyz[4],120.0,109.5);
+    }
+  }
+  else if(seq[site1]=='Y'||seq[site1]=='y'){
+    if(seq[site2]=='D'||seq[site2]=='d'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][5],sc[site1][rot1][6],sc[site2][rot2][1],sc[site2][rot2][0],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][5],sc[site1][rot1][6],sc[site2][rot2][2],sc[site2][rot2][0],120.,120.);
+    }
+    else if(seq[site2]=='E'||seq[site2]=='e'){
+      energy = HbondEnergyAtomAndAtom(sc[site1][rot1][5],sc[site1][rot1][6],sc[site2][rot2][2],sc[site2][rot2][1],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][5],sc[site1][rot1][6],sc[site2][rot2][3],sc[site2][rot2][1],120.,120.);
+    }
+    else if(seq[site2]=='K'||seq[site2]=='k'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][2],sc[site2][rot2][3],sc[site1][rot1][6],sc[site1][rot1][5],109.5,120.);
+    }
+    else if(seq[site2]=='R'||seq[site2]=='r'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][4],sc[site1][rot1][6],sc[site1][rot1][5],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][3],sc[site2][rot2][5],sc[site1][rot1][6],sc[site1][rot1][5],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][2],sc[site1][rot1][6],sc[site1][rot1][5],120.,120.);
+    }
+    else if(seq[site2]=='W'||seq[site2]=='w'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][6],sc[site1][rot1][5],120.,120.);
+    }
+    else if(seq[site2]=='H'||seq[site2]=='h'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][1],sc[site1][rot1][6],sc[site1][rot1][5],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][5],sc[site1][rot1][6],sc[site2][rot2][4],sc[site2][rot2][2],120.,120.);
+    }
+    else if(seq[site2]=='N'||seq[site2]=='n'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][0],sc[site2][rot2][2],sc[site1][rot1][6],sc[site1][rot1][5],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][5],sc[site1][rot1][6],sc[site2][rot2][1],sc[site2][rot2][0],120.,120.);
+    }
+    else if(seq[site2]=='Q'||seq[site2]=='q'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][1],sc[site2][rot2][3],sc[site1][rot1][6],sc[site1][rot1][5],120.,120.)+
+        HbondEnergyAtomAndAtom(sc[site1][rot1][5],sc[site1][rot1][6],sc[site2][rot2][2],sc[site2][rot2][1],120.,120.);
+    }
+    else if(seq[site2]=='S'||seq[site2]=='s'){
+      energy = HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][6],sc[site1][rot1][5],109.5,120.);
+    }
+    else if(seq[site2]=='T'||seq[site2]=='t'){
+      energy = HbondEnergyAtomAndAtom(stru[site2].xyz[4],sc[site2][rot2][0],sc[site1][rot1][6],sc[site1][rot1][5],109.5,120.);
+    }
+    else if(seq[site2]=='Y'||seq[site2]=='y'){
+      energy = HbondEnergyAtomAndAtom(sc[site2][rot2][5],sc[site2][rot2][6],sc[site1][rot1][6],sc[site1][rot1][5],120.,120.);
+    }
+  }
+  return energy;
+}
+
+void SelfEnergy::EnergySidechainAndBackbone(int site,FV1 &ener)
+{
+  ener.assign(nrots[site],0.);
+  //residue internal energy
+  for(int j=0;j<4;j++){
+    for(int k=6;k<stru[site].atTypes.size();k++){
+      float eij=sqrt(depth[site][k]*depth[site][j]);
+      for(int r=0;r<nrots[site];r++){
+        float dist=Distance(stru[site].xyz[j],sc[site][r][k-5]);
+        //if(dist>VDW_DIST_CUT) continue;
+        float rij=VDWType(atomIdx[site][k],atomIdx[site][j],radius[site][k]+radius[site][j],dist);
+        ener[r]+=VDWEnergyAtomAndAtom(dist/rij,eij);
+      }
+    }
+  }
+
+  for(int i=0;i<conMap[site].size();i++){
+    int ipair=conMap[site][i];
+    //side-chain vs. main-chain vdW interactions
+    int n=seq[ipair]=='G'?4:5;
+    for(int j=0;j<n;j++){
+      for(int k=5;k<stru[site].atTypes.size();k++){
+        float eij=sqrt(depth[site][k]*depth[ipair][j]);
+        for(int r=0;r<nrots[site];r++){
+          float dist=Distance(stru[ipair].xyz[j],sc[site][r][k-5]);
+          //if(dist>VDW_DIST_CUT) continue;
+          float rij=VDWType(atomIdx[site][k],atomIdx[ipair][j],radius[site][k]+radius[ipair][j],dist);
+          ener[r]+=VDWEnergyAtomAndAtom(dist/rij,eij);
+        }
+      }
+    }
+    //side-chain vs. main-chain Hbond
+    for(int r=0;r<nrots[site];r++){
+      ener[r]+=EnergyPolarSidechainAndBackbone(site,r,ipair);
+    }
+  }
+}
+
+void SelfEnergy::EnergyRotamerSidechainAndFixedSidechain(int site,FV1 &ener)
+{
+  for(int i=0;i<conMap[site].size();i++){
+    int ipair=conMap[site][i];
+    if(bestrot[ipair]==-1){
+      continue;
+    }
+    for(int j=5;j<stru[ipair].atTypes.size();j++){
+      for(int k=5;k<stru[site].atTypes.size();k++){
+        float eij=sqrt(depth[site][k]*depth[ipair][j]);
+        for(int r=0;r<nrots[site];r++){
+          float dist=Distance(sc[ipair][0][j-5],sc[site][r][k-5]);
+          //if(dist>VDW_DIST_CUT) continue;
+          float rij=VDWType(atomIdx[site][k],atomIdx[ipair][j],radius[site][k]+radius[ipair][j],dist);
+          ener[r]+=VDWEnergyAtomAndAtom(dist/rij,eij);
+        }
+      }
+    }
+    //side-chain vs. side-chain polar energy
+    for(int r=0;r<nrots[site];r++){
+      ener[r]+=EnergyPolarSidechainAndSidechain(site,r,ipair,0);
+    }
+  }
+}
+
+
+
+
+void SelfEnergy::CalcSelfEnergy()
+{
+  SetVdwPar();
+  AssignConMap();
+  
+  FV1 ftmp;
+  eTableSelf.assign(nres,ftmp);
+  //calculate self-energy
+  for(int i=0;i<nres;i++){
+    if(nrots[i]<2){
+      continue;
+    }
+    EnergySidechainAndBackbone(i,eTableSelf[i]);
+  }
+
+  int nPosFixedNonAlaGly=0;
+  for(int i=0;i<nres;i++){
+    if(nrots[i]==1){
+      nPosFixedNonAlaGly++;
+    }
+    if(nrots[i]<2){
+      continue;
+    }
+    float emin=1e8;
+    for(int j=0;j<nrots[i];j++){
+      if(eTableSelf[i][j]<emin){
+        emin=eTableSelf[i][j];
+      }
+    }
+    for(int j=0;j<nrots[i];j++){
+      if(eTableSelf[i][j]>emin+SEC_CUT){
+        nrots[i]--;
+        eTableSelf[i].erase(eTableSelf[i].begin()+j);
+        probRot[i].erase(probRot[i].begin()+j);
+        chi[i].erase(chi[i].begin()+j);
+        sc[i].erase(sc[i].begin()+j);
+        j--;
+      }
+    }
+    if(nrots[i]==1){
+      //cout<<"fixed residue index: "<<i<<endl;
+      bestrot[i]=0;
+      nPosFixedNonAlaGly++;
+    }
+  }
+#ifndef DASPR_QUIET
+  cout<<"#residues fixed during self-energy-check: "<<nPosFixedNonAlaGly<<endl;
+#endif
+  
+  //update the self-energy table
+  for(int i=0;i<nres;i++){
+    if(nrots[i]<2){
+      continue;
+    }
+    for(int j=0;j<nrots[i];j++){
+      eTableSelf[i][j]+=RotamerPreferenceEnergy(i,j);
+    }
+    EnergyRotamerSidechainAndFixedSidechain(i,eTableSelf[i]);
+  }
+}
