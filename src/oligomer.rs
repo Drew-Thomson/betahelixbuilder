@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bundle::{build_bundle, bundle_target_sequences};
 use crate::design::{DesignError, PairSurrogateModel, residue_formal_charge};
-use crate::energy::{BudeForceField, EnergyOptions, evaluate_bundle, internal_energy};
+use crate::energy::{EnergyOptions, ForceField, evaluate_bundle, internal_energy};
 use crate::geometry::build_beta_helix;
 use crate::input::{
     BundleSpec, CCap, CanonicalResidue, Chirality, HelixParams, HelixPlacementParams, NCap,
@@ -852,11 +852,11 @@ fn generate_stage1_for_class(
     best_archive
 }
 
-pub(crate) fn score_monomer_right_left_3d(
+pub(crate) fn score_monomer_right_left_3d<F: ForceField + ?Sized>(
     seq: &Sequence,
     target_params: &HelixParams,
     decoy_params: &HelixParams,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<(f64, f64), OligomerError> {
@@ -891,12 +891,12 @@ fn estimated_major_radius(state: &OligomerState, minor: &HelixParams) -> f64 {
     estimated_major_radius_for_sym(state.symmetry, minor)
 }
 
-fn coarse_screen_oligomer(
+fn coarse_screen_oligomer<F: ForceField + ?Sized>(
     seq_daspr: &str,
     params: &HelixParams,
     state: &OligomerState,
     phi_center: f64,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<(f64, f64, f64), OligomerError> {
@@ -987,10 +987,10 @@ fn min_ca_point_helper(pts: &[Point3<f64>]) -> usize {
     pts.len()
 }
 
-fn run_workflow_inner(
+fn run_workflow_inner<F: ForceField + ?Sized>(
     config: &OligomerWorkflowConfig,
     surrogate: &PairSurrogateModel,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<OligomerWorkflowReport, OligomerError> {
@@ -1284,10 +1284,10 @@ fn run_workflow_inner(
 }
 
 /// Runs the water-soluble parallel oligomeric beta-helix design and multi-state assessment pipeline.
-pub fn design_oligomers(
+pub fn design_oligomers<F: ForceField + ?Sized>(
     config: &OligomerWorkflowConfig,
     surrogate: Option<&PairSurrogateModel>,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<OligomerWorkflowReport, OligomerError> {

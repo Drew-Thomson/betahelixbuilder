@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::design::{DesignError, PairSurrogateModel};
-use crate::energy::{BudeForceField, EnergyOptions};
+use crate::energy::{EnergyOptions, ForceField};
 use crate::input::HelixParams;
 use crate::probe::{AnchorParity, ProbeConfig, probe_pair_interactions};
 use crate::sidechain::DasprConfig;
@@ -56,6 +56,8 @@ pub struct CampaignManifest {
     pub max_seq_identity: f64,
     pub shard_index: usize,
     pub num_shards: usize,
+    #[serde(default)]
+    pub force_field: String,
     pub version: String,
     pub timestamp_unix: u64,
 }
@@ -80,9 +82,16 @@ impl CampaignManifest {
             max_seq_identity,
             shard_index,
             num_shards,
+            force_field: String::new(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             timestamp_unix: now,
         }
+    }
+
+    /// Stamps the manifest with the active force-field name.
+    pub fn with_force_field(mut self, force_field: impl Into<String>) -> Self {
+        self.force_field = force_field.into();
+        self
     }
 }
 
@@ -199,10 +208,10 @@ impl CheckpointStore {
 }
 
 /// Loads a cached `probe-pairs` CSV if present, otherwise computes and caches it atomically.
-pub fn load_or_build_surrogate(
+pub fn load_or_build_surrogate<F: ForceField + ?Sized>(
     cache_path: &Path,
     params: &HelixParams,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
     threads: Option<usize>,

@@ -204,7 +204,30 @@ pub struct PairInteraction {
     pub charge: f64,
 }
 
-/// Aggregate BUDE energy score and optional pairwise interaction breakdown.
+/// Detailed physical term breakdown for EvoEF2 / EvoEF1 energy evaluations.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct EvoEf2Breakdown {
+    pub vdw_att: f64,
+    pub vdw_rep: f64,
+    pub elec: f64,
+    pub desolv_polar: f64,
+    pub desolv_hydro: f64,
+    pub hb_bb_bb: f64,
+    pub hb_sc_bb: f64,
+    pub hb_sc_sc: f64,
+    pub ssbond: f64,
+    pub reference: f64,
+    pub rotamer: f64,
+}
+
+impl EvoEf2Breakdown {
+    /// Total weighted hydrogen-bonding energy across backbone/sidechain channels.
+    pub fn hbond_total(&self) -> f64 {
+        self.hb_bb_bb + self.hb_sc_bb + self.hb_sc_sc
+    }
+}
+
+/// Aggregate force-field energy score and optional pairwise interaction breakdown.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct EnergyScore {
     pub total: f64,
@@ -214,15 +237,193 @@ pub struct EnergyScore {
     pub unparameterized_atoms: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub interactions: Vec<PairInteraction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evoef2: Option<EvoEf2Breakdown>,
 }
 
 impl fmt::Display for EnergyScore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "total={:.3} (steric={:.3}, desolvation={:.3}, charge={:.3})",
-            self.total, self.steric, self.desolvation, self.charge
-        )
+        if let Some(ev) = &self.evoef2 {
+            write!(
+                f,
+                "total={:.3} (vdw_att={:.3}, vdw_rep={:.3}, elec={:.3}, desolv_p={:.3}, desolv_h={:.3}, hbond={:.3}, ref={:.3})",
+                self.total,
+                ev.vdw_att,
+                ev.vdw_rep,
+                ev.elec,
+                ev.desolv_polar,
+                ev.desolv_hydro,
+                ev.hbond_total(),
+                ev.reference,
+            )
+        } else {
+            write!(
+                f,
+                "total={:.3} (steric={:.3}, desolvation={:.3}, charge={:.3})",
+                self.total, self.steric, self.desolvation, self.charge
+            )
+        }
+    }
+}
+
+/// Selectable force-field backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForceFieldKind {
+    /// Native BUDE all-atom force field (`bude_2016v1.json`).
+    #[default]
+    Bude,
+    /// Native EvoEF2 CHARMM19-LK force field with Table S3/S4 design weights.
+    EvoEf2,
+    /// Native EvoEF1 CHARMM19-LK force field with ΔΔG stability weights.
+    EvoEf1,
+}
+
+impl ForceFieldKind {
+    /// Canonical identifier string for manifests, logs, and surrogate caches.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bude => "bude_2016v1",
+            Self::EvoEf2 => "evoef2",
+            Self::EvoEf1 => "evoef1",
+        }
+    }
+}
+
+/// Abstract all-atom force-field evaluator over heavy-atom [`ScoredStructure`] inputs.
+pub trait ForceField: Send + Sync {
+    /// Canonical force-field identifier (used in manifests and surrogate caches).
+    fn name(&self) -> &'static str;
+
+    /// Evaluates full internal energy of `structure` (intra-chain + inter-chain).
+    fn internal_energy(&self, structure: &ScoredStructure, options: &EnergyOptions) -> EnergyScore;
+
+    /// Evaluates inter-chain interaction energy across distinct chains in `structure`.
+    fn interaction_energy(
+        &self,
+        structure: &ScoredStructure,
+        options: &EnergyOptions,
+    ) -> EnergyScore;
+
+    /// Evaluates the direct interaction between residues `seq_a` and `seq_b` on `chain_id`.
+    fn direct_residue_pair_energy(
+        &self,
+        structure: &ScoredStructure,
+        chain_id: char,
+        seq_a: i32,
+        seq_b: i32,
+        sidechain_only: bool,
+        options: &EnergyOptions,
+    ) -> EnergyScore;
+
+    /// Returns `true` if heavy atom `(res_name, atom_name)` is classified as hydrophobic.
+    fn is_hydrophobic_atom(&self, res_name: &str, atom_name: &str) -> bool;
+
+    /// Evaluates both `internal` and inter-chain `interaction` energies for a bundle.
+    fn evaluate_bundle(
+        &self,
+        structure: &ScoredStructure,
+        options: &EnergyOptions,
+    ) -> BundleEnergyReport {
+        BundleEnergyReport {
+            internal: self.internal_energy(structure, options),
+            interaction: self.interaction_energy(structure, options),
+        }
+    }
+}
+
+/// Runtime-selectable active force-field dispatcher (zero heap indirection).
+#[derive(Debug, Clone)]
+pub enum ActiveForceField {
+    Bude(BudeForceField),
+    EvoEf2(crate::evoef2::EvoEf2ForceField),
+}
+
+impl ActiveForceField {
+    /// Loads a force field for `kind`, optionally overriding parameters from `custom_path`.
+    pub fn load(kind: ForceFieldKind, custom_path: Option<&Path>) -> Result<Self, EnergyError> {
+        match kind {
+            ForceFieldKind::Bude => {
+                let ff = match custom_path {
+                    Some(p) => BudeForceField::from_file(p)?,
+                    None => BudeForceField::load_default()?,
+                };
+                Ok(Self::Bude(ff))
+            }
+            ForceFieldKind::EvoEf2 => {
+                let ff = match custom_path {
+                    Some(p) => crate::evoef2::EvoEf2ForceField::from_file(
+                        p,
+                        crate::evoef2::EvoEf2WeightSet::EvoEf2,
+                    )?,
+                    None => crate::evoef2::EvoEf2ForceField::evoef2()?,
+                };
+                Ok(Self::EvoEf2(ff))
+            }
+            ForceFieldKind::EvoEf1 => {
+                let ff = match custom_path {
+                    Some(p) => crate::evoef2::EvoEf2ForceField::from_file(
+                        p,
+                        crate::evoef2::EvoEf2WeightSet::EvoEf1,
+                    )?,
+                    None => crate::evoef2::EvoEf2ForceField::evoef1()?,
+                };
+                Ok(Self::EvoEf2(ff))
+            }
+        }
+    }
+}
+
+impl ForceField for ActiveForceField {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Bude(ff) => ff.name(),
+            Self::EvoEf2(ff) => ff.name(),
+        }
+    }
+
+    fn internal_energy(&self, structure: &ScoredStructure, options: &EnergyOptions) -> EnergyScore {
+        match self {
+            Self::Bude(ff) => ff.internal_energy(structure, options),
+            Self::EvoEf2(ff) => ff.internal_energy(structure, options),
+        }
+    }
+
+    fn interaction_energy(
+        &self,
+        structure: &ScoredStructure,
+        options: &EnergyOptions,
+    ) -> EnergyScore {
+        match self {
+            Self::Bude(ff) => ff.interaction_energy(structure, options),
+            Self::EvoEf2(ff) => ff.interaction_energy(structure, options),
+        }
+    }
+
+    fn direct_residue_pair_energy(
+        &self,
+        structure: &ScoredStructure,
+        chain_id: char,
+        seq_a: i32,
+        seq_b: i32,
+        sidechain_only: bool,
+        options: &EnergyOptions,
+    ) -> EnergyScore {
+        match self {
+            Self::Bude(ff) => {
+                ff.direct_residue_pair_energy(structure, chain_id, seq_a, seq_b, sidechain_only, options)
+            }
+            Self::EvoEf2(ff) => {
+                ff.direct_residue_pair_energy(structure, chain_id, seq_a, seq_b, sidechain_only, options)
+            }
+        }
+    }
+
+    fn is_hydrophobic_atom(&self, res_name: &str, atom_name: &str) -> bool {
+        match self {
+            Self::Bude(ff) => ff.is_hydrophobic_atom(res_name, atom_name),
+            Self::EvoEf2(ff) => ff.is_hydrophobic_atom(res_name, atom_name),
+        }
     }
 }
 
@@ -705,106 +906,138 @@ fn score_residue_pairs(
     score
 }
 
-/// Computes the BUDEFF internal energy of all residue pairs in `structure`.
-pub fn internal_energy(
-    structure: &ScoredStructure,
-    ff: &BudeForceField,
-    options: &EnergyOptions,
-) -> EnergyScore {
-    let mut unparameterized = Vec::new();
-    let mut residues = Vec::new();
-    for chain in &structure.chains {
-        residues.extend(index_chain(chain, ff, &mut unparameterized));
+impl ForceField for BudeForceField {
+    fn name(&self) -> &'static str {
+        "bude_2016v1"
     }
-    score_residue_pairs(&residues, None, ff, options, unparameterized)
+
+    fn internal_energy(&self, structure: &ScoredStructure, options: &EnergyOptions) -> EnergyScore {
+        let mut unparameterized = Vec::new();
+        let mut residues = Vec::new();
+        for chain in &structure.chains {
+            residues.extend(index_chain(chain, self, &mut unparameterized));
+        }
+        score_residue_pairs(&residues, None, self, options, unparameterized)
+    }
+
+    fn interaction_energy(
+        &self,
+        structure: &ScoredStructure,
+        options: &EnergyOptions,
+    ) -> EnergyScore {
+        let mut unparameterized = Vec::new();
+        let per_chain_residues: Vec<Vec<IndexedResidue<'_>>> = structure
+            .chains
+            .iter()
+            .map(|chain| index_chain(chain, self, &mut unparameterized))
+            .collect();
+
+        let mut total_score = EnergyScore {
+            unparameterized_atoms: unparameterized,
+            ..Default::default()
+        };
+
+        for i in 0..per_chain_residues.len() {
+            for j in (i + 1)..per_chain_residues.len() {
+                let pair_score = score_residue_pairs(
+                    &per_chain_residues[i],
+                    Some(&per_chain_residues[j]),
+                    self,
+                    options,
+                    Vec::new(),
+                );
+                total_score.steric += pair_score.steric;
+                total_score.desolvation += pair_score.desolvation;
+                total_score.charge += pair_score.charge;
+                total_score.interactions.extend(pair_score.interactions);
+            }
+        }
+        total_score.total = total_score.steric + total_score.desolvation + total_score.charge;
+        total_score
+    }
+
+    fn direct_residue_pair_energy(
+        &self,
+        structure: &ScoredStructure,
+        chain_id: char,
+        seq_a: i32,
+        seq_b: i32,
+        sidechain_only: bool,
+        options: &EnergyOptions,
+    ) -> EnergyScore {
+        if seq_a == seq_b {
+            return EnergyScore::default();
+        }
+        let Some(chain) = structure.chains.iter().find(|c| c.chain_id == chain_id) else {
+            return EnergyScore::default();
+        };
+        let (lo, hi) = if seq_a < seq_b {
+            (seq_a, seq_b)
+        } else {
+            (seq_b, seq_a)
+        };
+        let (Some(res_lo), Some(res_hi)) = (
+            chain.residues.iter().find(|r| r.seq_id == lo),
+            chain.residues.iter().find(|r| r.seq_id == hi),
+        ) else {
+            return EnergyScore::default();
+        };
+        let mut unparameterized = Vec::new();
+        let indexed = [
+            index_residue(chain_id, res_lo, self, sidechain_only, &mut unparameterized),
+            index_residue(chain_id, res_hi, self, sidechain_only, &mut unparameterized),
+        ];
+        score_residue_pairs(&indexed, None, self, options, unparameterized)
+    }
+
+    fn is_hydrophobic_atom(&self, res_name: &str, atom_name: &str) -> bool {
+        self.resolve_atom_params(res_name, atom_name)
+            .is_some_and(|p| p.hydrophobic_potential < 0.0)
+    }
 }
 
-/// Computes the direct BUDEFF interaction energy between residues `seq_a` and `seq_b` in `chain_id`.
+/// Computes the internal energy of all residue pairs in `structure` using `ff`.
+pub fn internal_energy<F: ForceField + ?Sized>(
+    structure: &ScoredStructure,
+    ff: &F,
+    options: &EnergyOptions,
+) -> EnergyScore {
+    ff.internal_energy(structure, options)
+}
+
+/// Computes the direct interaction energy between residues `seq_a` and `seq_b` in `chain_id`.
 ///
 /// Residues are ordered ascending by `seq_id` so adjacent-backbone filtering matches
 /// [`internal_energy`] for `|seq_a - seq_b| == 1`. Set `sidechain_only` to exclude
 /// backbone `N`, `CA`, `C`, and `O` atoms.
-pub fn direct_residue_pair_energy(
+pub fn direct_residue_pair_energy<F: ForceField + ?Sized>(
     structure: &ScoredStructure,
-    ff: &BudeForceField,
+    ff: &F,
     chain_id: char,
     seq_a: i32,
     seq_b: i32,
     sidechain_only: bool,
     options: &EnergyOptions,
 ) -> EnergyScore {
-    if seq_a == seq_b {
-        return EnergyScore::default();
-    }
-    let Some(chain) = structure.chains.iter().find(|c| c.chain_id == chain_id) else {
-        return EnergyScore::default();
-    };
-    let (lo, hi) = if seq_a < seq_b {
-        (seq_a, seq_b)
-    } else {
-        (seq_b, seq_a)
-    };
-    let (Some(res_lo), Some(res_hi)) = (
-        chain.residues.iter().find(|r| r.seq_id == lo),
-        chain.residues.iter().find(|r| r.seq_id == hi),
-    ) else {
-        return EnergyScore::default();
-    };
-    let mut unparameterized = Vec::new();
-    let indexed = [
-        index_residue(chain_id, res_lo, ff, sidechain_only, &mut unparameterized),
-        index_residue(chain_id, res_hi, ff, sidechain_only, &mut unparameterized),
-    ];
-    score_residue_pairs(&indexed, None, ff, options, unparameterized)
+    ff.direct_residue_pair_energy(structure, chain_id, seq_a, seq_b, sidechain_only, options)
 }
 
-/// Computes the BUDEFF inter-chain interaction energy across all distinct chain pairs.
-pub fn interaction_energy(
+/// Computes the inter-chain interaction energy across all distinct chain pairs using `ff`.
+pub fn interaction_energy<F: ForceField + ?Sized>(
     structure: &ScoredStructure,
-    ff: &BudeForceField,
+    ff: &F,
     options: &EnergyOptions,
 ) -> EnergyScore {
-    let mut unparameterized = Vec::new();
-    let per_chain_residues: Vec<Vec<IndexedResidue<'_>>> = structure
-        .chains
-        .iter()
-        .map(|chain| index_chain(chain, ff, &mut unparameterized))
-        .collect();
-
-    let mut total_score = EnergyScore {
-        unparameterized_atoms: unparameterized,
-        ..Default::default()
-    };
-
-    for i in 0..per_chain_residues.len() {
-        for j in (i + 1)..per_chain_residues.len() {
-            let pair_score = score_residue_pairs(
-                &per_chain_residues[i],
-                Some(&per_chain_residues[j]),
-                ff,
-                options,
-                Vec::new(),
-            );
-            total_score.steric += pair_score.steric;
-            total_score.desolvation += pair_score.desolvation;
-            total_score.charge += pair_score.charge;
-            total_score.interactions.extend(pair_score.interactions);
-        }
-    }
-    total_score.total = total_score.steric + total_score.desolvation + total_score.charge;
-    total_score
+    ff.interaction_energy(structure, options)
 }
 
-/// Computes both `internal` and inter-chain `interaction` BUDEFF energies for a bundle.
-pub fn evaluate_bundle(
+/// Computes both `internal` and inter-chain `interaction` energies for a bundle using `ff`.
+pub fn evaluate_bundle<F: ForceField + ?Sized>(
     structure: &ScoredStructure,
-    ff: &BudeForceField,
+    ff: &F,
     options: &EnergyOptions,
 ) -> BundleEnergyReport {
-    BundleEnergyReport {
-        internal: internal_energy(structure, ff, options),
-        interaction: interaction_energy(structure, ff, options),
-    }
+    ff.evaluate_bundle(structure, options)
 }
 
 /// Shrake-Rupley solvent-accessible surface area (SASA) summary comparing isolated chains vs. bundle.
@@ -921,10 +1154,10 @@ fn eval_atom_list_sasa(atoms: &[SasaAtom], unit_sphere: &[[f64; 3]]) -> (f64, f6
 /// Computes Shrake-Rupley buried total and side-chain hydrophobic SASA for an oligomeric bundle.
 ///
 /// Hydrophobic side-chain atoms are non-backbone core atoms (`seq_id >= 1`, excluding `N/CA/C/O`
-/// and `ACE`/`NH2`) whose BUDEFF `hydrophobic_potential < 0.0`.
-pub fn compute_buried_sasa(
+/// and `ACE`/`NH2`) classified as hydrophobic by `ff.is_hydrophobic_atom`.
+pub fn compute_buried_sasa<F: ForceField + ?Sized>(
     structure: &ScoredStructure,
-    ff: &BudeForceField,
+    ff: &F,
     probe_radius: f64,
     n_sphere_pts: usize,
 ) -> SasaReport {
@@ -949,10 +1182,7 @@ pub fn compute_buried_sasa(
                 }
                 let r_vdw = bondi_vdw_radius(&atom.element, &atom.atom_name);
                 let is_bb = is_adjacent_backbone_atom(&res.res_name, &atom.atom_name);
-                let is_hydro = !is_bb
-                    && ff
-                        .resolve_atom_params(&res.res_name, &atom.atom_name)
-                        .is_some_and(|p| p.hydrophobic_potential < 0.0);
+                let is_hydro = !is_bb && ff.is_hydrophobic_atom(&res.res_name, &atom.atom_name);
                 let sasa_atom = SasaAtom {
                     x: atom.pos.x,
                     y: atom.pos.y,

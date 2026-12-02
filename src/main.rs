@@ -5,26 +5,30 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command as ProcessCommand};
+use std::time::Instant;
 
 use betahelixbuilder::{
-    AbcdefOligomerEval, AbcdefRoleMode, AbcdefWorkflowConfig, AnchorParity, BudeForceField,
+    AbcdefOligomerEval, AbcdefRoleMode, AbcdefWorkflowConfig, ActiveForceField, AnchorParity,
     BundleEnergyReport, BundleSpec, CCap, CampaignManifest, CanonicalResidue, CheckpointStore,
     Chirality, DasprBackend, DasprConfig, DesignCandidate, DesignConfig, DesignConstraints,
-    DiversityConfig, EdgePattern, EnergyOptions, EnergyScore, FrameMode, Handedness, HelixParams,
-    HelixPlacementParams, HexDeCheckpointRecord, HexOligomerEval, HexOligomerTarget,
-    HexamerWorkflowConfig, LumenMode, MembraneDeCheckpointRecord, MembraneInterfaceGrammar,
-    MembraneLumenGrammar, MembraneOligomerEval, MembraneOligomerTarget, MembraneParams,
-    MembraneWorkflowConfig, MonomerNegativeDesignConfig, MonomerSpec, NCap, OligomerState,
-    OligomerWorkflowConfig, OptObjective, OptimizeSpec, Orientation, PairSurrogateModel,
-    ParamValue, ProbeConfig, RankBy, ScoredStructure, SeamComposition, SeamPattern, SeamWidth,
-    Sequence, ShardSpec, Symmetry, TwistMode, build_beta_helix, build_bundle,
-    bundle_target_sequences, bundle_to_pdb_string, design_abcdef_hexamers, design_hexamers,
-    design_membrane_oligomers, design_oligomers, design_sequences, evaluate_bundle,
-    interaction_energy, internal_energy, load_or_build_surrogate, optimize_bundle, pack_bundle,
-    pack_chain, probe_pair_interactions, run_monomer_campaign, select_diverse_top_n,
-    to_pdb_string,
+    DiversityConfig, EdgePattern, EnergyOptions, EnergyScore, ForceField, ForceFieldKind,
+    FrameMode, Handedness, HelixParams, HelixPlacementParams, HexDeCheckpointRecord,
+    HexOligomerEval, HexOligomerTarget, HexamerWorkflowConfig, LumenMode,
+    MembraneDeCheckpointRecord, MembraneInterfaceGrammar, MembraneLumenGrammar,
+    MembraneOligomerEval, MembraneOligomerTarget, MembraneParams, MembraneWorkflowConfig,
+    MonomerNegativeDesignConfig, MonomerSpec, NCap, OligomerState, OligomerWorkflowConfig,
+    OptObjective, OptimizeSpec, Orientation, PairSurrogateModel, ParamValue, ProbeConfig, RankBy,
+    ScoredStructure, SeamComposition, SeamPattern, SeamWidth, Sequence, ShardSpec, Symmetry,
+    TwistMode, build_beta_helix, build_bundle, bundle_target_sequences, bundle_to_pdb_string,
+    design_abcdef_hexamers, design_hexamers, design_membrane_oligomers, design_oligomers,
+    design_sequences, evaluate_bundle, interaction_energy, internal_energy, kabsch_rmsd,
+    load_or_build_surrogate, optimize_bundle, pack_bundle, pack_bundle_to_structure, pack_chain,
+    pack_chain_to_structure, probe_pair_interactions, resolve_daspr_available,
+    run_monomer_campaign, select_diverse_top_n, to_pdb_string,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use rayon::prelude::*;
+use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Preset {
@@ -76,6 +80,31 @@ impl From<CliOrientation> for Orientation {
             CliOrientation::Antiparallel => Self::Antiparallel,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, Default)]
+enum CliForceField {
+    #[default]
+    Bude,
+    Evoef2,
+    Evoef1,
+}
+
+impl From<CliForceField> for ForceFieldKind {
+    fn from(ff: CliForceField) -> Self {
+        match ff {
+            CliForceField::Bude => Self::Bude,
+            CliForceField::Evoef2 => Self::EvoEf2,
+            CliForceField::Evoef1 => Self::EvoEf1,
+        }
+    }
+}
+
+fn load_active_ff(
+    ff: CliForceField,
+    custom_path: Option<&Path>,
+) -> Result<ActiveForceField, Box<dyn std::error::Error>> {
+    Ok(ActiveForceField::load(ff.into(), custom_path)?)
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -269,11 +298,13 @@ enum Command {
     Campaign(Box<CampaignArgs>),
     /// Merge completed sharded JSONL checkpoints into global top-N diverse candidates, FASTA, and PDBs.
     MergeShards(MergeShardsArgs),
+    /// Benchmark and compare BUDEFF vs EvoEF2/EvoEF1 on throughput, accuracy, and pair couplings.
+    CompareFf(CompareFfArgs),
 }
 
 #[derive(Debug, Args, Default)]
 struct EnergyFlags {
-    /// Evaluate BUDE force-field energy.
+    /// Evaluate force-field energy.
     #[arg(long)]
     energy: bool,
 
@@ -285,7 +316,11 @@ struct EnergyFlags {
     #[arg(long)]
     energy_json: bool,
 
-    /// Override BUDE force-field JSON path (defaults to BUDEFF_FF_PATH or bundled bude_2016v1.json).
+    /// Force field backend (`bude`, `evoef2`, or `evoef1`).
+    #[arg(long, value_enum, default_value_t = CliForceField::Bude)]
+    ff: CliForceField,
+
+    /// Override force-field JSON path (defaults to bundled table for the selected `--ff`).
     #[arg(long)]
     force_field: Option<PathBuf>,
 
@@ -299,11 +334,8 @@ impl EnergyFlags {
         self.energy || self.energy_details || self.energy_json
     }
 
-    fn load_ff(&self) -> Result<BudeForceField, Box<dyn std::error::Error>> {
-        match &self.force_field {
-            Some(p) => Ok(BudeForceField::from_file(p)?),
-            None => Ok(BudeForceField::load_default()?),
-        }
+    fn load_ff(&self) -> Result<ActiveForceField, Box<dyn std::error::Error>> {
+        load_active_ff(self.ff, self.force_field.as_deref())
     }
 
     fn options(&self) -> EnergyOptions {
@@ -542,7 +574,11 @@ struct OptimizeArgs {
     #[command(flatten)]
     daspr: DasprCliArgs,
 
-    /// Override BUDE force-field JSON path.
+    /// Force field backend (`bude`, `evoef2`, or `evoef1`).
+    #[arg(long, value_enum, default_value_t = CliForceField::Bude)]
+    ff: CliForceField,
+
+    /// Override force-field JSON path.
     #[arg(long)]
     force_field: Option<PathBuf>,
 
@@ -624,7 +660,11 @@ struct ProbePairsArgs {
     #[command(flatten)]
     daspr: DasprCliArgs,
 
-    /// Override BUDE force-field JSON path.
+    /// Force field backend (`bude`, `evoef2`, or `evoef1`).
+    #[arg(long, value_enum, default_value_t = CliForceField::Bude)]
+    ff: CliForceField,
+
+    /// Override force-field JSON path.
     #[arg(long)]
     force_field: Option<PathBuf>,
 
@@ -798,7 +838,11 @@ struct DesignSeqArgs {
     #[command(flatten)]
     daspr: DasprCliArgs,
 
-    /// Override BUDE force-field JSON path.
+    /// Force field backend (`bude`, `evoef2`, or `evoef1`).
+    #[arg(long, value_enum, default_value_t = CliForceField::Bude)]
+    ff: CliForceField,
+
+    /// Override force-field JSON path.
     #[arg(long)]
     force_field: Option<PathBuf>,
 
@@ -920,7 +964,11 @@ struct DesignOligomersArgs {
     #[command(flatten)]
     daspr: DasprCliArgs,
 
-    /// Override BUDE force-field JSON path.
+    /// Force field backend (`bude`, `evoef2`, or `evoef1`).
+    #[arg(long, value_enum, default_value_t = CliForceField::Bude)]
+    ff: CliForceField,
+
+    /// Override force-field JSON path.
     #[arg(long)]
     force_field: Option<PathBuf>,
 
@@ -1107,7 +1155,11 @@ struct DesignHexamersArgs {
     #[command(flatten)]
     daspr: DasprCliArgs,
 
-    /// Override BUDE force-field JSON path.
+    /// Force field backend (`bude`, `evoef2`, or `evoef1`).
+    #[arg(long, value_enum, default_value_t = CliForceField::Bude)]
+    ff: CliForceField,
+
+    /// Override force-field JSON path.
     #[arg(long)]
     force_field: Option<PathBuf>,
 
@@ -1248,6 +1300,9 @@ struct DesignMembraneArgs {
     #[command(flatten)]
     daspr: DasprCliArgs,
 
+    #[arg(long, value_enum, default_value_t = CliForceField::Bude)]
+    ff: CliForceField,
+
     #[arg(long)]
     force_field: Option<PathBuf>,
 
@@ -1337,6 +1392,9 @@ struct CampaignArgs {
     #[command(flatten)]
     daspr: DasprCliArgs,
 
+    #[arg(long, value_enum, default_value_t = CliForceField::Bude)]
+    ff: CliForceField,
+
     #[arg(long)]
     force_field: Option<PathBuf>,
 
@@ -1370,6 +1428,36 @@ struct MergeShardsArgs {
     max_seq_identity: f64,
 }
 
+#[derive(Debug, Args)]
+struct CompareFfArgs {
+    /// Optional output directory for `compare_ff_summary.json` and `compare_ff_report.md`.
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
+
+    /// Number of sequential timing iterations per structure (default 50).
+    #[arg(long, default_value_t = 50)]
+    iters: usize,
+
+    /// Include full 20x20 `probe-pairs` correlation comparison (takes longer).
+    #[arg(long)]
+    include_probe: bool,
+
+    /// Skip `D2` gramicidin Differential Evolution optimization benchmark.
+    #[arg(long)]
+    skip_optimize: bool,
+
+    /// Deterministic seed for optimization comparison.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+
+    /// Parallel rayon worker threads.
+    #[arg(long)]
+    threads: Option<usize>,
+
+    #[command(flatten)]
+    daspr: DasprCliArgs,
+}
+
 fn default_sequence(preset: Preset) -> &'static str {
     match preset {
         Preset::Beta63 | Preset::Gramicidin => "AaAaAaAaAaAaAaA",
@@ -1391,6 +1479,25 @@ fn write_score_text(
     show_details: bool,
 ) -> io::Result<()> {
     writeln!(writer, "{label}: {score}")?;
+    if let Some(ev) = &score.evoef2
+        && show_details
+    {
+        writeln!(
+            writer,
+            "  evoef2_terms: vdw_att={:.3} vdw_rep={:.3} elec={:.3} desolv_p={:.3} desolv_h={:.3} hb_bbbb={:.3} hb_scbb={:.3} hb_scsc={:.3} ssbond={:.3} ref={:.3} rot={:.3}",
+            ev.vdw_att,
+            ev.vdw_rep,
+            ev.elec,
+            ev.desolv_polar,
+            ev.desolv_hydro,
+            ev.hb_bb_bb,
+            ev.hb_sc_bb,
+            ev.hb_sc_sc,
+            ev.ssbond,
+            ev.reference,
+            ev.rotamer,
+        )?;
+    }
     if !score.unparameterized_atoms.is_empty() {
         writeln!(
             writer,
@@ -1733,10 +1840,7 @@ fn run_optimize(args: Box<OptimizeArgs>) -> Result<(), Box<dyn std::error::Error
         }
     }
 
-    let ff = match &args.force_field {
-        Some(p) => BudeForceField::from_file(p)?,
-        None => BudeForceField::load_default()?,
-    };
+    let ff = load_active_ff(args.ff, args.force_field.as_deref())?;
     let energy_opts = EnergyOptions {
         include_interactions: false,
         no_neighbour_backbone: true,
@@ -1842,10 +1946,7 @@ fn run_probe_pairs(args: ProbePairsArgs) -> Result<(), Box<dyn std::error::Error
         cfg.residues = Some(parse_probe_residues(res_str)?);
     }
 
-    let ff = match &args.force_field {
-        Some(p) => BudeForceField::from_file(p)?,
-        None => BudeForceField::load_default()?,
-    };
+    let ff = load_active_ff(args.ff, args.force_field.as_deref())?;
     let energy_opts = EnergyOptions {
         include_interactions: false,
         no_neighbour_backbone: true,
@@ -1968,10 +2069,7 @@ fn run_design_seq(args: DesignSeqArgs) -> Result<(), Box<dyn std::error::Error>>
         ..DesignConfig::default()
     };
 
-    let ff = match &args.force_field {
-        Some(p) => BudeForceField::from_file(p)?,
-        None => BudeForceField::load_default()?,
-    };
+    let ff = load_active_ff(args.ff, args.force_field.as_deref())?;
     let energy_opts = EnergyOptions {
         include_interactions: false,
         no_neighbour_backbone: true,
@@ -2104,10 +2202,7 @@ fn run_design_oligomers(args: DesignOligomersArgs) -> Result<(), Box<dyn std::er
         ..OligomerWorkflowConfig::default()
     };
 
-    let ff = match &args.force_field {
-        Some(p) => BudeForceField::from_file(p)?,
-        None => BudeForceField::load_default()?,
-    };
+    let ff = load_active_ff(args.ff, args.force_field.as_deref())?;
     let energy_opts = EnergyOptions {
         include_interactions: false,
         no_neighbour_backbone: true,
@@ -2167,10 +2262,7 @@ fn run_design_hexamers(args: DesignHexamersArgs) -> Result<(), Box<dyn std::erro
         states.push(HexOligomerTarget::parse(tok)?);
     }
 
-    let ff = match &args.force_field {
-        Some(p) => BudeForceField::from_file(p)?,
-        None => BudeForceField::load_default()?,
-    };
+    let ff = load_active_ff(args.ff, args.force_field.as_deref())?;
     let energy_opts = EnergyOptions {
         include_interactions: false,
         no_neighbour_backbone: true,
@@ -2496,10 +2588,7 @@ fn run_design_membrane(args: DesignMembraneArgs) -> Result<(), Box<dyn std::erro
         ..MembraneWorkflowConfig::default()
     };
 
-    let ff = match &args.force_field {
-        Some(p) => BudeForceField::from_file(p)?,
-        None => BudeForceField::load_default()?,
-    };
+    let ff = load_active_ff(args.ff, args.force_field.as_deref())?;
     let energy_opts = EnergyOptions {
         include_interactions: false,
         no_neighbour_backbone: true,
@@ -2893,13 +2982,15 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
         .clone()
         .unwrap_or_else(|| args.out_dir.join("checkpoints"));
     let store = CheckpointStore::open(&ckpt_dir)?;
+    let ff = load_active_ff(args.ff, args.force_field.as_deref())?;
     let manifest = CampaignManifest::new(
         args.goal.slug(),
         args.seed,
         length,
         args.max_seq_identity,
         shard_spec,
-    );
+    )
+    .with_force_field(ff.name());
     store.write_manifest(&manifest)?;
     fs::create_dir_all(&args.out_dir)?;
     fs::write(
@@ -2907,10 +2998,6 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
         serde_json::to_string_pretty(&manifest)?,
     )?;
 
-    let ff = match &args.force_field {
-        Some(p) => BudeForceField::from_file(p)?,
-        None => BudeForceField::load_default()?,
-    };
     let energy_opts = EnergyOptions {
         include_interactions: false,
         no_neighbour_backbone: true,
@@ -2920,7 +3007,7 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
     let surrogate = match &args.pair_csv {
         Some(path) => PairSurrogateModel::from_csv(path, args.pair_handedness.into())?,
         None => {
-            let cache_path = ckpt_dir.join("pair_surrogate_cache.csv");
+            let cache_path = ckpt_dir.join(format!("pair_surrogate_{}.csv", ff.name()));
             load_or_build_surrogate(
                 &cache_path,
                 &target_params,
@@ -3113,6 +3200,496 @@ fn run_merge_shards(args: MergeShardsArgs) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+struct ThroughputRow {
+    benchmark: String,
+    atoms: usize,
+    bude_us: f64,
+    evoef2_us: f64,
+    evoef1_us: f64,
+    evoef2_vs_bude_ratio: f64,
+    bude_rayon_ms: f64,
+    evoef2_rayon_ms: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct RefScoreRow {
+    structure: String,
+    ff: String,
+    total: f64,
+    steric: f64,
+    desolvation: f64,
+    charge: f64,
+    unparameterized_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct HandednessRow {
+    label: String,
+    sequence: String,
+    ff: String,
+    e_right: f64,
+    e_left_mirror: f64,
+    gap_left_minus_right: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct OptimizeCompareRow {
+    ff: String,
+    wall_secs: f64,
+    total_evals: usize,
+    bundle_radius: f64,
+    pitch: f64,
+    phi_c_alpha_deg: f64,
+    internal_total: f64,
+    interaction_total: f64,
+    chain_a_ca_rmsd_1nrm: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProbeDivergenceRow {
+    offset: isize,
+    anchor: String,
+    pair: String,
+    dde_bude: f64,
+    dde_evoef2: f64,
+    de_ala_bude: f64,
+    de_ala_evoef2: f64,
+    abs_diff_dde: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct ProbeCompareSummary {
+    n_pairs: usize,
+    pearson_dde_dmc: f64,
+    spearman_dde_dmc: f64,
+    pearson_de_vs_ala: f64,
+    spearman_de_vs_ala: f64,
+    top_diverging_pairs: Vec<ProbeDivergenceRow>,
+}
+
+#[derive(Debug, Serialize)]
+struct CompareFfReport {
+    throughput: Vec<ThroughputRow>,
+    reference_scores: Vec<RefScoreRow>,
+    handedness: Vec<HandednessRow>,
+    optimization: Vec<OptimizeCompareRow>,
+    probe_comparison: Option<ProbeCompareSummary>,
+}
+
+fn median_us_per_eval(iters: usize, mut f: impl FnMut() -> f64) -> f64 {
+    let n = iters.max(3);
+    let _ = f(); // warmup
+    let mut samples = Vec::with_capacity(n);
+    for _ in 0..n {
+        let t0 = Instant::now();
+        let val = f();
+        std::hint::black_box(val);
+        samples.push(t0.elapsed().as_secs_f64() * 1.0e6);
+    }
+    samples.sort_by(f64::total_cmp);
+    samples[n / 2]
+}
+
+fn rayon_batch_ms(batch: usize, f: impl Fn() -> f64 + Sync) -> f64 {
+    let t0 = Instant::now();
+    let sum: f64 = (0..batch).into_par_iter().map(|_| f()).sum();
+    std::hint::black_box(sum);
+    t0.elapsed().as_secs_f64() * 1.0e3
+}
+
+fn pearson_corr(xs: &[f64], ys: &[f64]) -> f64 {
+    let n = xs.len().min(ys.len());
+    if n < 2 {
+        return f64::NAN;
+    }
+    let mx = xs[..n].iter().sum::<f64>() / (n as f64);
+    let my = ys[..n].iter().sum::<f64>() / (n as f64);
+    let mut num = 0.0;
+    let mut dx2 = 0.0;
+    let mut dy2 = 0.0;
+    for (&x, &y) in xs[..n].iter().zip(&ys[..n]) {
+        let dx = x - mx;
+        let dy = y - my;
+        num += dx * dy;
+        dx2 += dx * dx;
+        dy2 += dy * dy;
+    }
+    let denom = (dx2 * dy2).sqrt();
+    if denom < 1e-12 {
+        0.0
+    } else {
+        num / denom
+    }
+}
+
+fn average_ranks(vals: &[f64]) -> Vec<f64> {
+    let mut idx: Vec<usize> = (0..vals.len()).collect();
+    idx.sort_by(|&a, &b| vals[a].total_cmp(&vals[b]));
+    let mut ranks = vec![0.0_f64; vals.len()];
+    let mut i = 0;
+    while i < idx.len() {
+        let mut j = i + 1;
+        while j < idx.len() && (vals[idx[j]] - vals[idx[i]]).abs() < 1e-12 {
+            j += 1;
+        }
+        let avg = 0.5 * ((i + 1) as f64 + j as f64);
+        for k in i..j {
+            ranks[idx[k]] = avg;
+        }
+        i = j;
+    }
+    ranks
+}
+
+fn spearman_corr(xs: &[f64], ys: &[f64]) -> f64 {
+    let rx = average_ranks(xs);
+    let ry = average_ranks(ys);
+    pearson_corr(&rx, &ry)
+}
+
+fn extract_chain_ca(st: &ScoredStructure, chain_id: char) -> Vec<nalgebra::Point3<f64>> {
+    st.chains
+        .iter()
+        .find(|c| c.chain_id == chain_id)
+        .map(|c| {
+            c.residues
+                .iter()
+                .filter(|r| r.seq_id >= 1 && !matches!(r.res_name.as_str(), "ACE" | "NH2"))
+                .filter_map(|r| r.atoms.iter().find(|a| a.atom_name == "CA").map(|a| a.pos))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn run_compare_ff(args: CompareFfArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(threads) = args.threads {
+        if threads == 0 {
+            return Err("threads must be >= 1".into());
+        }
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build_global();
+    }
+
+    let bude_ff = ActiveForceField::load(ForceFieldKind::Bude, None)?;
+    let evo2_ff = ActiveForceField::load(ForceFieldKind::EvoEf2, None)?;
+    let evo1_ff = ActiveForceField::load(ForceFieldKind::EvoEf1, None)?;
+    let opts = EnergyOptions::standard();
+    let daspr_cfg = args.daspr.into_daspr_config();
+    let has_daspr = resolve_daspr_available(&daspr_cfg).is_ok();
+
+    let build_mono = |seq_str: &str, params: &HelixParams| -> Result<ScoredStructure, Box<dyn std::error::Error>> {
+        let seq = Sequence::parse(seq_str)?;
+        let bb = build_beta_helix(&seq.as_poly_ala(true), params, 'A')?;
+        if has_daspr {
+            Ok(pack_chain_to_structure(&bb, &seq, &daspr_cfg)?)
+        } else {
+            Ok(ScoredStructure::from_chain(&bb))
+        }
+    };
+
+    let build_bndl = |sym: Symmetry, seq_str: &str, radius: f64, pitch: f64| -> Result<ScoredStructure, Box<dyn std::error::Error>> {
+        let spec = BundleSpec {
+            symmetry: sym,
+            keep_gly: false,
+            pack: has_daspr,
+            helices: vec![HelixPlacementParams {
+                sequence: seq_str.to_string(),
+                bundle_radius: radius,
+                pitch: Some(pitch),
+                phi_c_alpha_deg: 0.0,
+                azimuth_deg: None,
+                z_offset: 0.0,
+                orientation: Orientation::Parallel,
+                twist_mode: TwistMode::CoupledDarboux,
+                minor_params: HelixParams::beta_6_3(),
+                chain_id: None,
+            }],
+        };
+        let bundle = build_bundle(&spec)?;
+        if has_daspr {
+            let seqs = bundle_target_sequences(&spec)?;
+            Ok(pack_bundle_to_structure(&bundle, &seqs, &daspr_cfg)?)
+        } else {
+            Ok(ScoredStructure::from_bundle(&bundle))
+        }
+    };
+
+    let bench_cases: Vec<(&str, ScoredStructure)> = vec![
+        ("monomer_15mer", build_mono("Ac-VGAlAvVvWlWlWlW-NH2", &HelixParams::beta_6_3_gramicidin())?),
+        ("monomer_30mer", build_mono("Ac-AaLlVvWwYyKkEeQqSsTtAaLlVvWwYy-NH2", &HelixParams::beta_6_3())?),
+        ("bundle_d2_tetramer", build_bndl(Symmetry::Dn(2), "VGAlAvVvWlWlWlW", 8.0, 140.0)?),
+        ("bundle_c6_hexamer", build_bndl(Symmetry::Cn(6), "Ac-AaLlVvWwYyKkEeQqSsTtAaLlVvWwYy-NH2", 12.0, -140.0)?),
+    ];
+
+    let mut throughput = Vec::new();
+    for (name, st) in &bench_cases {
+        let atoms: usize = st.chains.iter().flat_map(|c| &c.residues).map(|r| r.atoms.len()).sum();
+        let bude_us = median_us_per_eval(args.iters, || internal_energy(st, &bude_ff, &opts).total);
+        let evoef2_us = median_us_per_eval(args.iters, || internal_energy(st, &evo2_ff, &opts).total);
+        let evoef1_us = median_us_per_eval(args.iters, || internal_energy(st, &evo1_ff, &opts).total);
+        let bude_rayon_ms = rayon_batch_ms(64, || internal_energy(st, &bude_ff, &opts).total);
+        let evoef2_rayon_ms = rayon_batch_ms(64, || internal_energy(st, &evo2_ff, &opts).total);
+        throughput.push(ThroughputRow {
+            benchmark: (*name).to_string(),
+            atoms,
+            bude_us,
+            evoef2_us,
+            evoef1_us,
+            evoef2_vs_bude_ratio: evoef2_us / bude_us.max(1e-6),
+            bude_rayon_ms,
+            evoef2_rayon_ms,
+        });
+    }
+
+    let mut reference_scores = Vec::new();
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for rel in ["examples/1NRM_poly_ala.pdb", "examples/2RQO_poly_ala.pdb"] {
+        let path = manifest_dir.join(rel);
+        if path.is_file() {
+            let st = ScoredStructure::from_pdb_str(&fs::read_to_string(&path)?)?;
+            for ff in [&bude_ff, &evo2_ff, &evo1_ff] {
+                let s = internal_energy(&st, ff, &opts);
+                reference_scores.push(RefScoreRow {
+                    structure: rel.to_string(),
+                    ff: ff.name().to_string(),
+                    total: s.total,
+                    steric: s.steric,
+                    desolvation: s.desolvation,
+                    charge: s.charge,
+                    unparameterized_count: s.unparameterized_atoms.len(),
+                });
+            }
+        }
+    }
+
+    let mut handedness = Vec::new();
+    let hand_cases = [
+        ("poly_ala_16", "Ac-AaAaAaAaAaAaAaAa-NH2", HelixParams::beta_6_3()),
+        ("gramicidin_15", "VGAlAvVvWlWlWlW", HelixParams::beta_6_3_gramicidin()),
+        ("polar_salt_12", "Ac-SsKkEeRrQqNnWwYyAaLlVvIi-NH2", HelixParams::beta_6_3()),
+    ];
+    for (label, seq_str, r_params) in hand_cases {
+        let l_params = r_params.mirror_enantiomer();
+        let st_r = build_mono(seq_str, &r_params)?;
+        let st_l = build_mono(seq_str, &l_params)?;
+        for ff in [&bude_ff, &evo2_ff, &evo1_ff] {
+            let er = internal_energy(&st_r, ff, &opts).total;
+            let el = internal_energy(&st_l, ff, &opts).total;
+            handedness.push(HandednessRow {
+                label: label.to_string(),
+                sequence: seq_str.to_string(),
+                ff: ff.name().to_string(),
+                e_right: er,
+                e_left_mirror: el,
+                gap_left_minus_right: el - er,
+            });
+        }
+    }
+
+    let mut optimization = Vec::new();
+    let opt_yaml = manifest_dir.join("examples/optimize_d2_gramicidin.yaml");
+    let ref_1nrm_ca = manifest_dir
+        .join("examples/1NRM_poly_ala.pdb")
+        .is_file()
+        .then(|| {
+            fs::read_to_string(manifest_dir.join("examples/1NRM_poly_ala.pdb"))
+                .ok()
+                .and_then(|txt| ScoredStructure::from_pdb_str(&txt).ok())
+                .map(|st| extract_chain_ca(&st, 'A'))
+        })
+        .flatten();
+
+    if !args.skip_optimize && has_daspr && opt_yaml.is_file() {
+        let mut spec: OptimizeSpec = serde_yml::from_str(&fs::read_to_string(&opt_yaml)?)?;
+        spec.de.seed = args.seed;
+        for ff in [&bude_ff, &evo2_ff, &evo1_ff] {
+            let t0 = Instant::now();
+            let res = optimize_bundle(&spec, ff, &opts, &daspr_cfg)?;
+            let wall_secs = t0.elapsed().as_secs_f64();
+            let h0 = &res.best_spec.helices[0];
+            let best_st = ScoredStructure::from_pdb_str(&res.best_pdb)?;
+            let chain_a_ca = extract_chain_ca(&best_st, 'A');
+            let rmsd = ref_1nrm_ca.as_ref().and_then(|ref_ca| {
+                if ref_ca.len() == chain_a_ca.len() && !ref_ca.is_empty() {
+                    kabsch_rmsd(&chain_a_ca, ref_ca).ok()
+                } else {
+                    None
+                }
+            });
+            optimization.push(OptimizeCompareRow {
+                ff: ff.name().to_string(),
+                wall_secs,
+                total_evals: res.total_evals,
+                bundle_radius: h0.bundle_radius,
+                pitch: h0.pitch.unwrap_or(0.0),
+                phi_c_alpha_deg: h0.phi_c_alpha_deg,
+                internal_total: res.best_energy.internal.total,
+                interaction_total: res.best_energy.interaction.total,
+                chain_a_ca_rmsd_1nrm: rmsd,
+            });
+        }
+    }
+
+    let probe_comparison = if args.include_probe && has_daspr {
+        let pcfg = ProbeConfig {
+            threads: args.threads,
+            ..ProbeConfig::default()
+        };
+        let rep_bude = probe_pair_interactions(&pcfg, &bude_ff, &opts, &daspr_cfg)?;
+        let rep_evo2 = probe_pair_interactions(&pcfg, &evo2_ff, &opts, &daspr_cfg)?;
+        let mut map_bude: HashMap<(isize, Chirality, char, char), (f64, f64)> = HashMap::new();
+        for r in &rep_bude.rows {
+            map_bude.insert(
+                (r.offset, r.anchor_chirality, r.res_i_code, r.res_j_code),
+                (r.dde_dmc, r.de_vs_ala),
+            );
+        }
+        let mut xs_dmc = Vec::new();
+        let mut ys_dmc = Vec::new();
+        let mut xs_ala = Vec::new();
+        let mut ys_ala = Vec::new();
+        let mut divs = Vec::new();
+        for r in &rep_evo2.rows {
+            if let Some(&(b_dmc, b_ala)) =
+                map_bude.get(&(r.offset, r.anchor_chirality, r.res_i_code, r.res_j_code))
+                && b_dmc.is_finite()
+                && r.dde_dmc.is_finite()
+            {
+                xs_dmc.push(b_dmc);
+                ys_dmc.push(r.dde_dmc);
+                xs_ala.push(b_ala);
+                ys_ala.push(r.de_vs_ala);
+                divs.push(ProbeDivergenceRow {
+                    offset: r.offset,
+                    anchor: format!("{:?}", r.anchor_chirality),
+                    pair: format!("{}-{}", r.res_i_code, r.res_j_code),
+                    dde_bude: b_dmc,
+                    dde_evoef2: r.dde_dmc,
+                    de_ala_bude: b_ala,
+                    de_ala_evoef2: r.de_vs_ala,
+                    abs_diff_dde: (r.dde_dmc - b_dmc).abs(),
+                });
+            }
+        }
+        divs.sort_by(|a, b| b.abs_diff_dde.total_cmp(&a.abs_diff_dde));
+        divs.truncate(10);
+        Some(ProbeCompareSummary {
+            n_pairs: xs_dmc.len(),
+            pearson_dde_dmc: pearson_corr(&xs_dmc, &ys_dmc),
+            spearman_dde_dmc: spearman_corr(&xs_dmc, &ys_dmc),
+            pearson_de_vs_ala: pearson_corr(&xs_ala, &ys_ala),
+            spearman_de_vs_ala: spearman_corr(&xs_ala, &ys_ala),
+            top_diverging_pairs: divs,
+        })
+    } else {
+        None
+    };
+
+    let mut md = String::new();
+    md.push_str("# Force Field Comparison: BUDEFF vs EvoEF2 / EvoEF1\n\n");
+    if !has_daspr {
+        md.push_str("> Note: `dASPR` rotamer library was not found in this environment; side-chain packing fell back to poly-Ala/Gly and DE optimization / probe-pairs were skipped.\n\n");
+    }
+    md.push_str("## 1. Throughput (median us/eval & 64-eval Rayon batch ms)\n\n");
+    md.push_str("| Benchmark | Heavy Atoms | BUDE (us) | EvoEF2 (us) | EvoEF1 (us) | EvoEF2/BUDE | BUDE 64x (ms) | EvoEF2 64x (ms) |\n");
+    md.push_str("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+    for r in &throughput {
+        md.push_str(&format!(
+            "| {} | {} | {:.1} | {:.1} | {:.1} | {:.2}x | {:.2} | {:.2} |\n",
+            r.benchmark,
+            r.atoms,
+            r.bude_us,
+            r.evoef2_us,
+            r.evoef1_us,
+            r.evoef2_vs_bude_ratio,
+            r.bude_rayon_ms,
+            r.evoef2_rayon_ms
+        ));
+    }
+
+    if !reference_scores.is_empty() {
+        md.push_str("\n## 2. Reference Structures\n\n");
+        md.push_str("| Structure | FF | Total | Steric | Desolv | Charge | Unparam |\n");
+        md.push_str("| :--- | :--- | ---: | ---: | ---: | ---: | ---: |\n");
+        for r in &reference_scores {
+            md.push_str(&format!(
+                "| {} | {} | {:.3} | {:.3} | {:.3} | {:.3} | {} |\n",
+                r.structure, r.ff, r.total, r.steric, r.desolvation, r.charge, r.unparameterized_count
+            ));
+        }
+    }
+
+    md.push_str("\n## 3. Mirror-Decoy Handedness Gaps (`E_left - E_right`)\n\n");
+    md.push_str("| Case | FF | E_right | E_left_mirror | Gap (L - R) |\n");
+    md.push_str("| :--- | :--- | ---: | ---: | ---: |\n");
+    for r in &handedness {
+        md.push_str(&format!(
+            "| {} | {} | {:.3} | {:.3} | {:+.3} |\n",
+            r.label, r.ff, r.e_right, r.e_left_mirror, r.gap_left_minus_right
+        ));
+    }
+
+    if !optimization.is_empty() {
+        md.push_str("\n## 4. Seeded D2 Gramicidin DE Optimization\n\n");
+        md.push_str("| FF | Time (s) | Evals | Radius (A) | Pitch (A) | Phi (deg) | Internal | Interaction | ChainA CA RMSD vs 1NRM |\n");
+        md.push_str("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+        for r in &optimization {
+            let rmsd_s = r
+                .chain_a_ca_rmsd_1nrm
+                .map_or_else(|| "N/A".to_string(), |v| format!("{v:.3}"));
+            md.push_str(&format!(
+                "| {} | {:.2} | {} | {:.3} | {:.2} | {:.2} | {:.3} | {:.3} | {} |\n",
+                r.ff,
+                r.wall_secs,
+                r.total_evals,
+                r.bundle_radius,
+                r.pitch,
+                r.phi_c_alpha_deg,
+                r.internal_total,
+                r.interaction_total,
+                rmsd_s
+            ));
+        }
+    }
+
+    if let Some(p) = &probe_comparison {
+        md.push_str("\n## 5. Pairwise Probing Correlation (BUDEFF vs EvoEF2)\n\n");
+        md.push_str(&format!(
+            "- Pairs compared: `{}`\n- `ddE_DMC`: Pearson `r = {:.4}`, Spearman `rho = {:.4}`\n- `dE_vs_Ala`: Pearson `r = {:.4}`, Spearman `rho = {:.4}`\n\n",
+            p.n_pairs, p.pearson_dde_dmc, p.spearman_dde_dmc, p.pearson_de_vs_ala, p.spearman_de_vs_ala
+        ));
+        md.push_str("| Offset | Anchor | Pair | ddE BUDE | ddE EvoEF2 | dE_Ala BUDE | dE_Ala EvoEF2 |\n");
+        md.push_str("| ---: | :--- | :--- | ---: | ---: | ---: | ---: |\n");
+        for d in &p.top_diverging_pairs {
+            md.push_str(&format!(
+                "| {:+} | {} | {} | {:+.3} | {:+.3} | {:+.3} | {:+.3} |\n",
+                d.offset, d.anchor, d.pair, d.dde_bude, d.dde_evoef2, d.de_ala_bude, d.de_ala_evoef2
+            ));
+        }
+    }
+
+    print!("{md}");
+
+    if let Some(out_dir) = &args.out_dir {
+        fs::create_dir_all(out_dir)?;
+        let report = CompareFfReport {
+            throughput,
+            reference_scores,
+            handedness,
+            optimization,
+            probe_comparison,
+        };
+        fs::write(
+            out_dir.join("compare_ff_summary.json"),
+            serde_json::to_string_pretty(&report)?,
+        )?;
+        fs::write(out_dir.join("compare_ff_report.md"), &md)?;
+    }
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
     let res = match cli.command {
@@ -3127,6 +3704,7 @@ fn main() {
         Command::DesignMembrane(args) => run_design_membrane(*args),
         Command::Campaign(args) => run_campaign(*args),
         Command::MergeShards(args) => run_merge_shards(args),
+        Command::CompareFf(args) => run_compare_ff(args),
     };
     if let Err(err) = res {
         eprintln!("error: {err}");

@@ -22,7 +22,7 @@ use crate::bundle::{build_bundle, bundle_target_sequences};
 use crate::checkpoint::{CheckpointStore, ShardSpec};
 use crate::design::{PairSurrogateModel, residue_formal_charge};
 use crate::diversity::{DiversityConfig, select_diverse_top_n};
-use crate::energy::{BudeForceField, EnergyOptions, ScoredStructure};
+use crate::energy::{EnergyOptions, ForceField, ScoredStructure};
 use crate::membrane::{MembraneParams, evaluate_membrane_bundle, evaluate_membrane_monomer};
 use crate::input::{
     BundleSpec, CCap, CanonicalResidue, Chirality, HelixParams, HelixPlacementParams, NCap,
@@ -712,11 +712,11 @@ struct MemSeed {
     mono_dg_mem: f64,
 }
 
-fn score_membrane_monomer_3d(
+fn score_membrane_monomer_3d<F: ForceField + ?Sized>(
     seq: &Sequence,
     target_params: &HelixParams,
     decoy_params: &HelixParams,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
     mem_params: &MembraneParams,
@@ -764,10 +764,10 @@ fn coarse_grid_for_target(
     grid
 }
 
-fn run_membrane_workflow_inner(
+fn run_membrane_workflow_inner<F: ForceField + ?Sized>(
     config: &MembraneWorkflowConfig,
     model: &PairSurrogateModel,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<MembraneWorkflowReport, OligomerError> {
@@ -1318,10 +1318,10 @@ fn run_membrane_workflow_inner(
 }
 
 /// Runs the transmembrane `C4–C7` single-pass oligomer design and implicit-bilayer DE assessment workflow.
-pub fn design_membrane_oligomers(
+pub fn design_membrane_oligomers<F: ForceField + ?Sized>(
     config: &MembraneWorkflowConfig,
     surrogate: Option<&PairSurrogateModel>,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<MembraneWorkflowReport, OligomerError> {

@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::energy::{
-    BudeForceField, BundleEnergyReport, EnergyOptions, ScoredStructure, bondi_vdw_radius,
+    BundleEnergyReport, EnergyOptions, ForceField, ScoredStructure, bondi_vdw_radius,
     evaluate_bundle, fibonacci_unit_sphere,
 };
 use crate::input::CanonicalResidue;
@@ -500,9 +500,9 @@ pub fn measure_axial_pore_profile(
 }
 
 /// Evaluates a packed monomeric transmembrane helix using [`evaluate_membrane_bundle`].
-pub fn evaluate_membrane_monomer(
+pub fn evaluate_membrane_monomer<F: ForceField + ?Sized>(
     structure: &ScoredStructure,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     membrane_params: &MembraneParams,
 ) -> MembraneEnergyReport {
@@ -510,9 +510,9 @@ pub fn evaluate_membrane_monomer(
 }
 
 /// Evaluates an assembled membrane helix or oligomeric pore bundle.
-pub fn evaluate_membrane_bundle(
+pub fn evaluate_membrane_bundle<F: ForceField + ?Sized>(
     structure: &ScoredStructure,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     membrane_params: &MembraneParams,
 ) -> MembraneEnergyReport {

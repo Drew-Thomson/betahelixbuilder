@@ -14,6 +14,7 @@ pub mod daspr_ffi;
 pub mod design;
 pub mod diversity;
 pub mod energy;
+pub mod evoef2;
 pub mod geometry;
 pub mod hexamer;
 pub mod input;
@@ -22,6 +23,7 @@ pub mod membrane_workflow;
 pub mod oligomer;
 pub mod optimization;
 pub mod pdb;
+pub mod polar_h;
 pub mod probe;
 pub mod sidechain;
 
@@ -38,11 +40,13 @@ pub use design::{
 };
 pub use diversity::{DiversityConfig, select_diverse_top_n, sequence_identity};
 pub use energy::{
-    AtomFfParams, BudeForceField, BundleEnergyReport, ElectrostaticType, EnergyError,
-    EnergyOptions, EnergyScore, PairInteraction, SasaReport, ScoredAtom, ScoredChain,
-    ScoredResidue, ScoredStructure, compute_buried_sasa, direct_residue_pair_energy,
-    evaluate_bundle, interaction_energy, internal_energy, pair_energy,
+    ActiveForceField, AtomFfParams, BudeForceField, BundleEnergyReport, ElectrostaticType,
+    EnergyError, EnergyOptions, EnergyScore, EvoEf2Breakdown, ForceField, ForceFieldKind,
+    PairInteraction, SasaReport, ScoredAtom, ScoredChain, ScoredResidue, ScoredStructure,
+    compute_buried_sasa, direct_residue_pair_energy, evaluate_bundle, interaction_energy,
+    internal_energy, pair_energy,
 };
+pub use evoef2::{EvoEf2ForceField, EvoEf2Options, EvoEf2WeightSet};
 pub use geometry::{
     AcetylCap, AmideCap, BuildError, Chain, CurveSample, ResidueAtoms, backbone_dihedrals,
     bond_angle_deg, bond_length, build_beta_helix, build_helix_along_curve, dihedral_deg,

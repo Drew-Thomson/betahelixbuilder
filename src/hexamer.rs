@@ -24,7 +24,7 @@ use crate::bundle::{build_bundle, bundle_target_sequences};
 use crate::checkpoint::{CheckpointStore, ShardSpec};
 use crate::design::{PairSurrogateModel, residue_formal_charge};
 use crate::diversity::{DiversityConfig, select_diverse_top_n};
-use crate::energy::{BudeForceField, EnergyOptions, ScoredStructure, evaluate_bundle};
+use crate::energy::{EnergyOptions, ForceField, ScoredStructure, evaluate_bundle};
 use crate::input::{
     BundleSpec, CCap, CanonicalResidue, HelixParams, HelixPlacementParams, NCap, Orientation,
     Sequence, Symmetry, TwistMode,
@@ -1181,10 +1181,10 @@ struct HexMonomerSeed {
     hand_gap: f64,
 }
 
-fn run_hex_workflow_inner(
+fn run_hex_workflow_inner<F: ForceField + ?Sized>(
     config: &HexamerWorkflowConfig,
     surrogate: &PairSurrogateModel,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<HexamerWorkflowReport, OligomerError> {
@@ -1859,10 +1859,10 @@ fn run_hex_workflow_inner(
 }
 
 /// Runs the two-interface parallel hexamer (`C6`) design and scalable multi-state assessment workflow.
-pub fn design_hexamers(
+pub fn design_hexamers<F: ForceField + ?Sized>(
     config: &HexamerWorkflowConfig,
     surrogate: Option<&PairSurrogateModel>,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<HexamerWorkflowReport, OligomerError> {

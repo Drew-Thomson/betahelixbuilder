@@ -25,7 +25,7 @@ use crate::bundle::{build_bundle, bundle_target_sequences};
 use crate::checkpoint::{CheckpointStore, ShardSpec};
 use crate::diversity::{DiversityConfig, select_diverse_top_n};
 use crate::energy::{
-    BudeForceField, EnergyOptions, EnergyScore, compute_buried_sasa, internal_energy,
+    EnergyOptions, EnergyScore, ForceField, compute_buried_sasa, internal_energy,
 };
 use crate::geometry::build_beta_helix;
 use crate::input::{
@@ -671,6 +671,8 @@ pub struct DesignCandidate {
 /// Full output report produced by [`design_sequences`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DesignReport {
+    #[serde(default)]
+    pub force_field: String,
     pub host_baseline_sequence: String,
     pub host_3d_target_energy: f64,
     pub host_3d_decoy_energy: f64,
@@ -1376,11 +1378,11 @@ struct Eval3dResult {
     dec_pdb: String,
 }
 
-fn evaluate_pair_3d(
+fn evaluate_pair_3d<F: ForceField + ?Sized>(
     seq: &Sequence,
     target_params: &HelixParams,
     decoy_params: &HelixParams,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
     emit_pdb: bool,
@@ -1411,11 +1413,11 @@ fn evaluate_pair_3d(
     })
 }
 
-fn screen_monomer_anti_oligomerization(
+fn screen_monomer_anti_oligomerization<F: ForceField + ?Sized>(
     seq_with_caps: &str,
     e_mono_r: f64,
     params: &HelixParams,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> (f64, f64, f64) {
@@ -1483,20 +1485,20 @@ fn screen_monomer_anti_oligomerization(
     (c2_de, d1_de, c2_sasa.max(d1_sasa))
 }
 
-struct Eval3dCtx<'a> {
+struct Eval3dCtx<'a, F: ForceField + ?Sized> {
     surrogate: &'a PairSurrogateModel,
     config: &'a DesignConfig,
     decoy_params: &'a HelixParams,
     host_3d_target_energy: f64,
-    ff: &'a BudeForceField,
+    ff: &'a F,
     energy_opts: &'a EnergyOptions,
     daspr_cfg: &'a DasprConfig,
 }
 
-fn apply_3d_result(
+fn apply_3d_result<F: ForceField + ?Sized>(
     cand: &mut DesignCandidate,
     indices: &[usize],
-    ctx: &Eval3dCtx<'_>,
+    ctx: &Eval3dCtx<'_, F>,
     res: Eval3dResult,
 ) {
     let seq = indices_to_sequence(indices, ctx.config.n_cap, ctx.config.c_cap);
@@ -1530,10 +1532,10 @@ fn apply_3d_result(
     cand.decoy_pdb = res.dec_pdb;
 }
 
-fn refine_candidate_termini_3d(
+fn refine_candidate_termini_3d<F: ForceField + ?Sized>(
     cand: &mut DesignCandidate,
     mut cur_indices: Vec<usize>,
-    ctx: &Eval3dCtx<'_>,
+    ctx: &Eval3dCtx<'_, F>,
 ) -> Result<(), DesignError> {
     let config = ctx.config;
     let n = config.length;
@@ -1630,10 +1632,10 @@ fn refine_candidate_termini_3d(
     Ok(())
 }
 
-fn run_design_pipeline(
+fn run_design_pipeline<F: ForceField + ?Sized>(
     config: &DesignConfig,
     surrogate: &PairSurrogateModel,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<DesignReport, DesignError> {
@@ -1767,6 +1769,7 @@ fn run_design_pipeline(
     }
 
     Ok(DesignReport {
+        force_field: ff.name().to_string(),
         host_baseline_sequence: format_with_caps(&host_seq),
         host_3d_target_energy: host_3d.e_tgt.total,
         host_3d_decoy_energy: host_3d.e_dec.total,
@@ -1781,10 +1784,10 @@ fn run_design_pipeline(
 ///
 /// If `surrogate` is `None`, automatically runs [`probe_pair_interactions`] on
 /// `config.target_params` (22-mer host, both L/D anchors) first.
-pub fn design_sequences(
+pub fn design_sequences<F: ForceField + ?Sized>(
     config: &DesignConfig,
     surrogate: Option<&PairSurrogateModel>,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<DesignReport, DesignError> {
@@ -1826,11 +1829,11 @@ pub fn design_sequences(
 
 /// Runs a multi-subclass, checkpointed, diversity-clustered monomer campaign (~100 candidates)
 /// with explicit `C2`/`D1` anti-oligomerization negative design.
-pub fn run_monomer_campaign(
+pub fn run_monomer_campaign<F: ForceField + ?Sized>(
     base_cfg: &DesignConfig,
     target_n: usize,
     surrogate: Option<&PairSurrogateModel>,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<DesignReport, DesignError> {
@@ -2106,6 +2109,7 @@ pub fn run_monomer_campaign(
         }
 
         Ok(DesignReport {
+            force_field: ff.name().to_string(),
             host_baseline_sequence: format_with_caps(&host_seq),
             host_3d_target_energy: host_3d.e_tgt.total,
             host_3d_decoy_energy: host_3d.e_dec.total,
@@ -2225,6 +2229,7 @@ pub(crate) mod tests {
             make_row(Chirality::D, 6, 'E', 'R', -4.0, -103.5),
         ];
         let rep = ProbeReport {
+            force_field: "bude_2016v1".to_string(),
             base_sequence: "Ac-AaAaAaAaAaAaAaAaAaAaAa-NH2".to_string(),
             e_aa: -100.0,
             offsets: vec![-1, 1, 5, 6, 7],

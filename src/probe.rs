@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::energy::{
-    BudeForceField, EnergyOptions, ScoredStructure, direct_residue_pair_energy, internal_energy,
+    EnergyOptions, ForceField, ScoredStructure, direct_residue_pair_energy, internal_energy,
 };
 use crate::geometry::build_beta_helix;
 use crate::input::{
@@ -224,6 +224,8 @@ pub struct SkippedPair {
 /// Full result returned by [`probe_pair_interactions`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProbeReport {
+    #[serde(default)]
+    pub force_field: String,
     pub base_sequence: String,
     pub e_aa: f64,
     pub offsets: Vec<isize>,
@@ -646,9 +648,9 @@ struct DoubleJob {
     res_j: CanonicalResidue,
 }
 
-fn score_pair_terms(
+fn score_pair_terms<F: ForceField + ?Sized>(
     structure: &ScoredStructure,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     anchor_seq_id: usize,
     partner_seq_id: usize,
@@ -677,10 +679,10 @@ fn score_pair_terms(
     (direct_full, direct_sc)
 }
 
-fn evaluate_all_variants(
+fn evaluate_all_variants<F: ForceField + ?Sized>(
     plan: &ProbePlan,
     config: &ProbeConfig,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<(f64, Vec<PairProbeRow>, Vec<SkippedPair>), ProbeError> {
@@ -994,10 +996,10 @@ pub fn compute_parity_comparisons(
     comparisons
 }
 
-/// Runs the systematic pairwise side-chain scan using `dASPR` and native BUDEFF scoring.
-pub fn probe_pair_interactions(
+/// Runs the systematic pairwise side-chain scan using `dASPR` and the selected force field.
+pub fn probe_pair_interactions<F: ForceField + ?Sized>(
     config: &ProbeConfig,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<ProbeReport, ProbeError> {
@@ -1043,6 +1045,7 @@ pub fn probe_pair_interactions(
         .collect();
 
     Ok(ProbeReport {
+        force_field: ff.name().to_string(),
         base_sequence: plan.base_sequence.to_daspr_string(),
         e_aa,
         offsets: plan.offsets,
@@ -1215,6 +1218,7 @@ mod tests {
             direct_sc_charge: 0.0,
         };
         let report = ProbeReport {
+            force_field: "bude_2016v1".to_string(),
             base_sequence: "Ac-AaAaAaAaAaAaAaAaAaAaAa-NH2".to_string(),
             e_aa: -10.0,
             offsets: vec![6],

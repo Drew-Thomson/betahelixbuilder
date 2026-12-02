@@ -16,7 +16,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::bundle::{build_bundle, bundle_target_sequences};
 use crate::energy::{
-    BudeForceField, BundleEnergyReport, EnergyOptions, ScoredStructure, evaluate_bundle,
+    BundleEnergyReport, EnergyOptions, ForceField, ScoredStructure, evaluate_bundle,
 };
 use crate::input::{
     BundleSpec, HelixParams, HelixPlacementParams, InputError, Orientation, Symmetry, TwistMode,
@@ -935,9 +935,9 @@ where
 }
 
 /// Runs Differential Evolution bundle optimisation with implicit `dASPR` side-chain packing.
-pub fn optimize_bundle(
+pub fn optimize_bundle<F: ForceField + ?Sized>(
     spec: &OptimizeSpec,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<OptimizeResult, OptError> {
@@ -997,6 +997,7 @@ impl std::error::Error for OptError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::energy::BudeForceField;
     use std::path::PathBuf;
 
     #[test]

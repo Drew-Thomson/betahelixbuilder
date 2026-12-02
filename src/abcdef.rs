@@ -27,8 +27,8 @@ use crate::checkpoint::{CheckpointStore, ShardSpec};
 use crate::design::{PairSurrogateModel, residue_formal_charge};
 use crate::diversity::{DiversityConfig, select_diverse_top_n};
 use crate::energy::{
-    BudeForceField, EnergyOptions, SasaReport, ScoredStructure, compute_buried_sasa,
-    evaluate_bundle, internal_energy,
+    EnergyOptions, ForceField, SasaReport, ScoredStructure, compute_buried_sasa, evaluate_bundle,
+    internal_energy,
 };
 use crate::hexamer::{
     ALIPHATIC_SEAM, AROMATIC_CORE, HexOligomerTarget, POLAR_NEUTRAL, circular_mean_azimuth_rad,
@@ -985,10 +985,10 @@ fn generate_stage1_abcdef(
     generate_stage1_abcdef_with_role(layout, surrogate, config, config.role_mode, split_orient, rng)
 }
 
-fn score_single_chain_3d(
+fn score_single_chain_3d<F: ForceField + ?Sized>(
     seq: &Sequence,
     params: &HelixParams,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<f64, OligomerError> {
@@ -1035,11 +1035,11 @@ pub(crate) fn r_min_safe_for_sym(symmetry: Symmetry, params: &HelixParams) -> f6
     }
 }
 
-fn run_ab_heterodimer_de(
+fn run_ab_heterodimer_de<F: ForceField + ?Sized>(
     seed: &AbcdefSeed,
     cand_id: usize,
     config: &AbcdefWorkflowConfig,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<AbcdefDimerEval, OligomerError> {
@@ -1231,12 +1231,12 @@ fn run_ab_heterodimer_de(
     })
 }
 
-fn run_homotypic_dimer_de(
+fn run_homotypic_dimer_de<F: ForceField + ?Sized>(
     seed: &AbcdefSeed,
     cand_id: usize,
     is_a: bool,
     config: &AbcdefWorkflowConfig,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<AbcdefDimerEval, OligomerError> {
@@ -1336,10 +1336,10 @@ struct AbcdefDimerCkpt {
     bb: AbcdefDimerEval,
 }
 
-fn run_abcdef_inner(
+fn run_abcdef_inner<F: ForceField + ?Sized>(
     config: &AbcdefWorkflowConfig,
     surrogate: &PairSurrogateModel,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<AbcdefWorkflowReport, OligomerError> {
@@ -2075,10 +2075,10 @@ fn run_abcdef_inner(
 
 /// Runs the `abcdef` two-interface parallel hexamer (`C6`) workflow with `Ser`-masked
 /// heterodimer/homodimer triage and Shrake-Rupley buried hydrophobic SASA scoring.
-pub fn design_abcdef_hexamers(
+pub fn design_abcdef_hexamers<F: ForceField + ?Sized>(
     config: &AbcdefWorkflowConfig,
     surrogate: Option<&PairSurrogateModel>,
-    ff: &BudeForceField,
+    ff: &F,
     energy_opts: &EnergyOptions,
     daspr_cfg: &DasprConfig,
 ) -> Result<AbcdefWorkflowReport, OligomerError> {
