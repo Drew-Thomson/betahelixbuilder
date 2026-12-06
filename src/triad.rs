@@ -1,0 +1,1620 @@
+//! Repetitive 3-residue hydrophobic triad water-soluble trimer/tetramer (`C3`, `C4`, `D2`) workflow.
+//!
+//! Contracts the oligomerization interface to three adjacent residues per repeat unit
+//! `(outer_left, center, outer_right)` across 4-unit `6×4` (`24` res) or `6,7,6,6` (`25` res)
+//! schedules:
+//! - Interfacial hydrophobic triads are locked identically across all 4 repeat units.
+//! - Outermost triad slots are restricted to small residues (`A/S/T/V`, favoring `A/S/T`).
+//! - Center triad slots explore aliphatic (`V/L/I`) and aromatic (`F/Y/W`) cores.
+//! - Flanking/exterior polar residues use a repeating uncharged base with per-unit `K/R/D/E`
+//!   charge variation to tune solubility and trimer/tetramer vs dimer/higher-oligomer selectivity.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use rand::Rng;
+use rand::SeedableRng;
+use rand::seq::IndexedRandom;
+use rand_chacha::ChaCha8Rng;
+use rayon::ThreadPoolBuilder;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::abcdef::r_min_safe_for_sym;
+use crate::bundle::{build_bundle, bundle_target_sequences};
+use crate::checkpoint::{CheckpointStore, ShardSpec};
+use crate::design::{PairSurrogateModel, residue_formal_charge};
+use crate::diversity::{DiversityConfig, select_diverse_top_n};
+use crate::energy::{
+    EnergyOptions, ForceField, ScoredStructure, compute_buried_sasa, evaluate_bundle,
+};
+use crate::hexamer::{circular_mean_azimuth_rad, format_sector_codes};
+use crate::input::{
+    BundleSpec, CCap, CanonicalResidue, Chirality, HelixParams, HelixPlacementParams, NCap,
+    Orientation, Sequence, Symmetry, TwistMode,
+};
+use crate::oligomer::{
+    OligomerError, OligomerState, POLAR_EXTERIOR, RepeatSchedule, estimated_major_radius_for_sym,
+    format_capped_sequence, indices_to_sequence, measure_min_ca_distance, net_charge_of, res_idx,
+    score_monomer_right_left_3d,
+};
+use crate::optimization::{
+    ConvergenceStats, DeConfig, OptHelixSpec, OptObjective, OptimizeSpec, ParamValue,
+    optimize_bundle,
+};
+#[cfg(test)]
+use crate::probe::CHEM_GROUP_ORDER;
+use crate::probe::{AnchorParity, ProbeConfig, probe_pair_interactions};
+use crate::sidechain::{DasprConfig, pack_bundle_to_structure, resolve_daspr_available};
+
+const SMALL_OUTER: [CanonicalResidue; 4] = [
+    CanonicalResidue::Ala,
+    CanonicalResidue::Ser,
+    CanonicalResidue::Thr,
+    CanonicalResidue::Val,
+];
+
+const CENTER_ALIPHATIC: [CanonicalResidue; 3] = [
+    CanonicalResidue::Val,
+    CanonicalResidue::Leu,
+    CanonicalResidue::Ile,
+];
+
+const CENTER_AROMATIC: [CanonicalResidue; 3] = [
+    CanonicalResidue::Phe,
+    CanonicalResidue::Tyr,
+    CanonicalResidue::Trp,
+];
+
+const UNCHARGED_EXT: [CanonicalResidue; 6] = [
+    CanonicalResidue::Gln,
+    CanonicalResidue::Asn,
+    CanonicalResidue::Ser,
+    CanonicalResidue::Thr,
+    CanonicalResidue::His,
+    CanonicalResidue::Ala,
+];
+
+const NEG_CHARGED: [CanonicalResidue; 2] = [CanonicalResidue::Asp, CanonicalResidue::Glu];
+
+/// Chemistry class at the center position of the 3-residue hydrophobic triad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriadCenterClass {
+    /// Bulky aliphatic center (`V/L/I`).
+    Aliphatic,
+    /// Aromatic center (`F/Y/W`).
+    Aromatic,
+}
+
+impl TriadCenterClass {
+    /// Short CSV/subclass label (`aliphatic` or `aromatic`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Aliphatic => "aliphatic",
+            Self::Aromatic => "aromatic",
+        }
+    }
+
+    fn allowed_center_residues(self) -> &'static [CanonicalResidue] {
+        match self {
+            Self::Aliphatic => &CENTER_ALIPHATIC,
+            Self::Aromatic => &CENTER_AROMATIC,
+        }
+    }
+}
+
+/// Flanking charge grammar across the 4 repeat units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriadFlankMode {
+    /// Left flanks allow `+` (`K/R`), right flanks allow `-` (`D/E`), favoring parallel `C3`/`C4`.
+    ParallelBias,
+    /// Both flanks allow `+`/`-` per unit, supporting both antiparallel `D2` and parallel `C3`/`C4`.
+    MixedFlank,
+}
+
+impl TriadFlankMode {
+    /// Short CSV/subclass label (`parallel_bias` or `mixed_flank`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ParallelBias => "parallel_bias",
+            Self::MixedFlank => "mixed_flank",
+        }
+    }
+}
+
+/// Residue role layout across 4 repeat units for a contracted 3-residue hydrophobic triad.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriadLayout {
+    pub length: usize,
+    pub schedule: RepeatSchedule,
+    /// `start + 1` per repeat unit (outermost core position 1).
+    pub outer_left_indices: Vec<usize>,
+    /// `start + 2` per repeat unit (center core position).
+    pub center_indices: Vec<usize>,
+    /// `start + 3` per repeat unit (outermost core position 2).
+    pub outer_right_indices: Vec<usize>,
+    /// `start + 0` per repeat unit (left flanking exterior).
+    pub left_flank_indices: Vec<usize>,
+    /// `start + 4` per repeat unit (right flanking exterior).
+    pub right_flank_indices: Vec<usize>,
+    /// `start + 5` per repeat unit (opposite-face exterior).
+    pub back_ext_indices: Vec<usize>,
+    /// Inter-unit exterior spacer indices (`[12]` for `Repeat6766`).
+    pub spacer_indices: Vec<usize>,
+}
+
+impl TriadLayout {
+    /// Builds the 4-unit triad role layout for `Repeat6x4` (`24` res) or `Repeat6766` (`25` res).
+    pub fn build(schedule: RepeatSchedule) -> Result<Self, OligomerError> {
+        let Some(starts) = schedule.unit_starts() else {
+            return Err(OligomerError::InvalidConfig(
+                "TriadLayout requires Repeat6x4 or Repeat6766 schedule (got Free)".to_string(),
+            ));
+        };
+        let length = schedule
+            .total_length()
+            .expect("scheduled repeat has fixed total length");
+
+        let mut outer_left_indices = Vec::with_capacity(starts.len());
+        let mut center_indices = Vec::with_capacity(starts.len());
+        let mut outer_right_indices = Vec::with_capacity(starts.len());
+        let mut left_flank_indices = Vec::with_capacity(starts.len());
+        let mut right_flank_indices = Vec::with_capacity(starts.len());
+        let mut back_ext_indices = Vec::with_capacity(starts.len());
+
+        for &s in starts {
+            left_flank_indices.push(s);
+            outer_left_indices.push(s + 1);
+            center_indices.push(s + 2);
+            outer_right_indices.push(s + 3);
+            right_flank_indices.push(s + 4);
+            back_ext_indices.push(s + 5);
+        }
+
+        Ok(Self {
+            length,
+            schedule,
+            outer_left_indices,
+            center_indices,
+            outer_right_indices,
+            left_flank_indices,
+            right_flank_indices,
+            back_ext_indices,
+            spacer_indices: schedule.spacer_indices().to_vec(),
+        })
+    }
+
+    /// Returns all 12 core hydrophobic triad indices across the 4 repeat units.
+    pub fn triad_indices(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.center_indices.len() * 3);
+        for t in 0..self.center_indices.len() {
+            out.push(self.outer_left_indices[t]);
+            out.push(self.center_indices[t]);
+            out.push(self.outer_right_indices[t]);
+        }
+        out
+    }
+
+    /// `phi_c_alpha_deg` pointing the circular mean of the triad center axis along `radial_in` (`0°`).
+    pub fn aligned_phi_c_alpha_deg(&self, params: &HelixParams) -> f64 {
+        -circular_mean_azimuth_rad(&self.center_indices, params).to_degrees()
+    }
+}
+
+/// Default oligomer panel competing trimers/tetramers (`C3`, `D2`, `C4`) against dimers (`C2`, `D1`)
+/// and larger assemblies (`C5`, `C6`, `D3`).
+pub fn default_triad_states() -> Vec<OligomerState> {
+    ["C2", "D1", "C3", "D2", "C4", "C5", "C6", "D3"]
+        .into_iter()
+        .map(|s| OligomerState::parse(s).expect("valid built-in triad state"))
+        .collect()
+}
+
+/// Returns `true` when `sym` is a trimer/tetramer target (`C3`, `C4`, or `D2`).
+pub fn is_target_sym(sym: Symmetry) -> bool {
+    matches!(sym, Symmetry::Cn(3) | Symmetry::Cn(4) | Symmetry::Dn(2))
+}
+
+/// Returns `true` when `state` is a trimer/tetramer target (`C3`, `C4`, or `D2`).
+pub fn is_trimer_tetramer_target(state: &OligomerState) -> bool {
+    is_target_sym(state.symmetry)
+}
+
+/// Configuration for the repetitive 3-residue triad trimer/tetramer design workflow.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TriadWorkflowConfig {
+    /// Repeat schedule (`Repeat6x4` = 24 res or `Repeat6766` = 25 res).
+    pub schedule: RepeatSchedule,
+    pub n_cap: NCap,
+    pub c_cap: CCap,
+    pub target_params: HelixParams,
+    pub center_classes: Vec<TriadCenterClass>,
+    pub flank_modes: Vec<TriadFlankMode>,
+    pub exclude_arg: bool,
+    /// Stage-1 SA preference bonus per `A/S/T` outer residue (`0.0` for `V`).
+    pub small_outer_bonus: f64,
+    pub monomer_specificity_weight: f64,
+    pub flank_charge_weight: f64,
+    pub min_monomer_hand_gap: f64,
+    pub sa_restarts_per_class: usize,
+    pub sa_steps: usize,
+    pub coarse_pool_size: usize,
+    pub top_de: usize,
+    pub states: Vec<OligomerState>,
+    pub de_pop_size: usize,
+    pub de_generations: usize,
+    pub early_stop_patience: Option<usize>,
+    pub max_seq_identity: f64,
+    pub tail_drop_tol_per_chain: f64,
+    pub last_drop_tol_per_chain: f64,
+    pub checkpoint_dir: Option<PathBuf>,
+    pub resume: bool,
+    pub shard: Option<ShardSpec>,
+    pub seed: u64,
+    pub threads: Option<usize>,
+}
+
+impl Default for TriadWorkflowConfig {
+    fn default() -> Self {
+        Self {
+            schedule: RepeatSchedule::Repeat6x4,
+            n_cap: NCap::Acetyl,
+            c_cap: CCap::Amide,
+            target_params: HelixParams::beta_6_3(),
+            center_classes: vec![TriadCenterClass::Aliphatic, TriadCenterClass::Aromatic],
+            flank_modes: vec![TriadFlankMode::ParallelBias, TriadFlankMode::MixedFlank],
+            exclude_arg: false,
+            small_outer_bonus: 0.75,
+            monomer_specificity_weight: 0.45,
+            flank_charge_weight: 1.2,
+            min_monomer_hand_gap: 5.0,
+            sa_restarts_per_class: 16,
+            sa_steps: 2500,
+            coarse_pool_size: 80,
+            top_de: 60,
+            states: default_triad_states(),
+            de_pop_size: 16,
+            de_generations: 12,
+            early_stop_patience: Some(4),
+            max_seq_identity: 0.85,
+            tail_drop_tol_per_chain: 0.25,
+            last_drop_tol_per_chain: 0.05,
+            checkpoint_dir: None,
+            resume: false,
+            shard: None,
+            seed: 42,
+            threads: None,
+        }
+    }
+}
+
+/// Monomer gating & multi-state summary for one repetitive triad design.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TriadMonomerCandidate {
+    pub candidate_id: usize,
+    pub sequence_with_caps: String,
+    pub sequence_core: String,
+    pub schedule: RepeatSchedule,
+    pub center_class: TriadCenterClass,
+    pub flank_mode: TriadFlankMode,
+    /// Locked 3-residue core motif per repeat unit (`{outer_left}{center}{outer_right}`, e.g. `ALS`).
+    pub triad_motif: String,
+    pub left_flank_codes: String,
+    pub right_flank_codes: String,
+    pub net_charge: i32,
+    pub aligned_phi_deg: f64,
+    pub surr_target_de: f64,
+    pub surr_hand_gap: f64,
+    pub e_3d_right: f64,
+    pub e_3d_left_decoy: f64,
+    pub e_3d_hand_gap: f64,
+    pub passed_hand_gate: bool,
+    pub promoted_to_de: bool,
+    pub coarse_target_de_assoc: f64,
+    pub coarse_selectivity_gap: f64,
+    pub best_target_state: String,
+    pub target_assoc_per_chain: f64,
+    pub best_competitor_state: String,
+    pub competitor_assoc_per_chain: f64,
+    pub selectivity_gap: f64,
+}
+
+/// Full Stage-3B DE evaluation for one `(candidate, state)` pair in the triad workflow.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TriadOligomerEval {
+    pub candidate_id: usize,
+    pub sequence_with_caps: String,
+    pub schedule: RepeatSchedule,
+    pub center_class: TriadCenterClass,
+    pub flank_mode: TriadFlankMode,
+    pub triad_motif: String,
+    pub state_label: String,
+    pub num_chains: usize,
+    pub is_parallel: bool,
+    pub is_target_state: bool,
+    pub coarse_best_radius: f64,
+    pub coarse_best_pitch: f64,
+    pub opt_radius: f64,
+    pub opt_pitch: f64,
+    pub opt_phi_c_alpha_deg: f64,
+    pub opt_z_offset: f64,
+    pub min_interchain_ca_dist: f64,
+    pub buried_total_sasa_per_chain: f64,
+    pub buried_sc_hydro_sasa_per_chain: f64,
+    pub buried_sc_hydro_fraction: f64,
+    pub e_bundle_internal: f64,
+    pub e_per_chain: f64,
+    pub de_assoc_per_chain: f64,
+    pub e_inter_per_chain: f64,
+    pub still_minimizing: bool,
+    pub tail_drop_per_chain: f64,
+    pub last_gen_drop_per_chain: f64,
+    pub final_pop_std_per_chain: f64,
+    pub boundary_hits: usize,
+    #[serde(skip)]
+    pub best_pdb: String,
+}
+
+/// JSONL checkpoint record persisted per `(candidate, state)` Stage-3B DE evaluation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TriadDeCheckpointRecord {
+    pub sequence_with_caps: String,
+    pub state_label: String,
+    pub eval: TriadOligomerEval,
+    pub best_pdb: String,
+}
+
+/// Complete report returned by [`design_repeat_triad_oligomers`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TriadWorkflowReport {
+    pub schedule: RepeatSchedule,
+    pub monomers: Vec<TriadMonomerCandidate>,
+    pub de_evaluations: Vec<TriadOligomerEval>,
+}
+
+impl TriadWorkflowReport {
+    /// Formats a summary of repetitive triad monomer and Stage-3B trimer/tetramer DE hits.
+    pub fn format_summary(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "=== Repetitive Triad Trimer/Tetramer Workflow [{}] ({} coarse candidates, {} DE runs) ===\n",
+            self.schedule.label(),
+            self.monomers.len(),
+            self.de_evaluations.len(),
+        ));
+        for m in self.monomers.iter().filter(|m| m.promoted_to_de) {
+            let gate = if m.passed_hand_gate { "PASS" } else { "LOW_GAP" };
+            out.push_str(&format!(
+                "\n[Cand #{:02}] {} ({}, {}, triad={}, net={:+})\n  flanks L=[{}] R=[{}] | E_R={:.3} E_L={:.3} gap={:+.3} [{}]\n  Best Target ({}) dE={:+.3}/ch | Best Competitor ({}) dE={:+.3}/ch | sel={:+.3}\n",
+                m.candidate_id,
+                m.sequence_with_caps,
+                m.center_class.label(),
+                m.flank_mode.label(),
+                m.triad_motif,
+                m.net_charge,
+                m.left_flank_codes,
+                m.right_flank_codes,
+                m.e_3d_right,
+                m.e_3d_left_decoy,
+                m.e_3d_hand_gap,
+                gate,
+                m.best_target_state,
+                m.target_assoc_per_chain,
+                m.best_competitor_state,
+                m.competitor_assoc_per_chain,
+                m.selectivity_gap,
+            ));
+        }
+        out
+    }
+
+    /// Exports monomer screening table (`water_triad_{sched}_monomers.csv`).
+    pub fn monomer_csv(&self) -> String {
+        let mut out = String::from(
+            "candidate_id,sequence_with_caps,sequence_core,schedule,center_class,flank_mode,triad_motif,left_flank_codes,right_flank_codes,net_charge,aligned_phi_deg,surr_target_dE,surr_hand_gap,e_3d_right,e_3d_left_decoy,e_3d_hand_gap,passed_hand_gate,promoted_to_de,coarse_target_de_assoc,coarse_selectivity_gap,best_target_state,target_assoc_per_chain,best_competitor_state,competitor_assoc_per_chain,selectivity_gap\n",
+        );
+        for m in &self.monomers {
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{},{:.3},{:.4},{:.4},{:.6},{:.6},{:.6},{},{},{:.6},{:.6},{},{:.6},{},{:.6},{:.6}\n",
+                m.candidate_id,
+                m.sequence_with_caps,
+                m.sequence_core,
+                m.schedule.label(),
+                m.center_class.label(),
+                m.flank_mode.label(),
+                m.triad_motif,
+                m.left_flank_codes,
+                m.right_flank_codes,
+                m.net_charge,
+                m.aligned_phi_deg,
+                m.surr_target_de,
+                m.surr_hand_gap,
+                m.e_3d_right,
+                m.e_3d_left_decoy,
+                m.e_3d_hand_gap,
+                m.passed_hand_gate,
+                m.promoted_to_de,
+                m.coarse_target_de_assoc,
+                m.coarse_selectivity_gap,
+                m.best_target_state,
+                m.target_assoc_per_chain,
+                m.best_competitor_state,
+                m.competitor_assoc_per_chain,
+                m.selectivity_gap,
+            ));
+        }
+        out
+    }
+
+    /// Exports full Stage-3B DE evaluations (`water_triad_{sched}_screen.csv`).
+    pub fn oligomer_csv(&self) -> String {
+        let mut out = String::from(
+            "candidate_id,sequence_with_caps,schedule,center_class,flank_mode,triad_motif,state,num_chains,is_parallel,is_target_state,coarse_best_radius,coarse_best_pitch,opt_radius,opt_pitch,opt_phi_c_alpha_deg,opt_z_offset,min_interchain_ca_dist,buried_total_sasa_per_chain,buried_sc_hydro_sasa_per_chain,buried_sc_hydro_fraction,e_bundle_internal,e_per_chain,de_assoc_per_chain,e_inter_per_chain,still_minimizing,tail_drop_per_chain,last_gen_drop_per_chain,final_pop_std_per_chain,boundary_hits\n",
+        );
+        for e in &self.de_evaluations {
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{},{:.4},{:.2},{:.4},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{:.4},{:.6},{:.6},{:.6},{:.6},{},{:.6},{:.6},{:.6},{}\n",
+                e.candidate_id,
+                e.sequence_with_caps,
+                e.schedule.label(),
+                e.center_class.label(),
+                e.flank_mode.label(),
+                e.triad_motif,
+                e.state_label,
+                e.num_chains,
+                e.is_parallel,
+                e.is_target_state,
+                e.coarse_best_radius,
+                e.coarse_best_pitch,
+                e.opt_radius,
+                e.opt_pitch,
+                e.opt_phi_c_alpha_deg,
+                e.opt_z_offset,
+                e.min_interchain_ca_dist,
+                e.buried_total_sasa_per_chain,
+                e.buried_sc_hydro_sasa_per_chain,
+                e.buried_sc_hydro_fraction,
+                e.e_bundle_internal,
+                e.e_per_chain,
+                e.de_assoc_per_chain,
+                e.e_inter_per_chain,
+                e.still_minimizing,
+                e.tail_drop_per_chain,
+                e.last_gen_drop_per_chain,
+                e.final_pop_std_per_chain,
+                e.boundary_hits,
+            ));
+        }
+        out
+    }
+}
+
+fn validate_config(config: &TriadWorkflowConfig) -> Result<(), OligomerError> {
+    if config.schedule == RepeatSchedule::Free {
+        return Err(OligomerError::InvalidConfig(
+            "TriadWorkflowConfig requires Repeat6x4 or Repeat6766".to_string(),
+        ));
+    }
+    let len = config.schedule.total_length().expect("non-free length");
+    config
+        .target_params
+        .validate(len)
+        .map_err(|e| OligomerError::InvalidConfig(e.to_string()))?;
+    if config.center_classes.is_empty()
+        || config.flank_modes.is_empty()
+        || config.states.is_empty()
+    {
+        return Err(OligomerError::InvalidConfig(
+            "center_classes, flank_modes, and states must be non-empty".to_string(),
+        ));
+    }
+    if config.coarse_pool_size == 0
+        || config.top_de == 0
+        || config.de_pop_size < 4
+        || config.de_generations == 0
+    {
+        return Err(OligomerError::InvalidConfig(
+            "coarse_pool_size >= 1, top_de >= 1, de_pop_size >= 4, de_generations >= 1 required"
+                .to_string(),
+        ));
+    }
+    if !(config.max_seq_identity > 0.0 && config.max_seq_identity <= 1.0) {
+        return Err(OligomerError::InvalidConfig(format!(
+            "max_seq_identity must be in (0, 1], got {}",
+            config.max_seq_identity
+        )));
+    }
+    if let Some(shard) = config.shard {
+        ShardSpec::new(shard.index, shard.total).map_err(OligomerError::InvalidConfig)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct TriadChromosome {
+    outer_left: CanonicalResidue,
+    center: CanonicalResidue,
+    outer_right: CanonicalResidue,
+    base_left: CanonicalResidue,
+    base_right: CanonicalResidue,
+    base_back: CanonicalResidue,
+    left_overrides: [Option<CanonicalResidue>; 4],
+    right_overrides: [Option<CanonicalResidue>; 4],
+    back_overrides: [Option<CanonicalResidue>; 4],
+    spacer: CanonicalResidue,
+}
+
+impl TriadChromosome {
+    fn motif_code(&self) -> String {
+        format!(
+            "{}{}{}",
+            self.outer_left.case_char(Chirality::L),
+            self.center.case_char(Chirality::L),
+            self.outer_right.case_char(Chirality::L)
+        )
+    }
+
+    fn small_outer_score(&self, bonus: f64) -> f64 {
+        let mut score = 0.0;
+        if self.outer_left != CanonicalResidue::Val {
+            score += bonus;
+        }
+        if self.outer_right != CanonicalResidue::Val {
+            score += bonus;
+        }
+        score
+    }
+
+    fn assemble(&self, layout: &TriadLayout) -> Vec<usize> {
+        let mut idx = vec![0usize; layout.length];
+        for t in 0..4 {
+            idx[layout.left_flank_indices[t]] =
+                res_idx(self.left_overrides[t].unwrap_or(self.base_left));
+            idx[layout.outer_left_indices[t]] = res_idx(self.outer_left);
+            idx[layout.center_indices[t]] = res_idx(self.center);
+            idx[layout.outer_right_indices[t]] = res_idx(self.outer_right);
+            idx[layout.right_flank_indices[t]] =
+                res_idx(self.right_overrides[t].unwrap_or(self.base_right));
+            idx[layout.back_ext_indices[t]] =
+                res_idx(self.back_overrides[t].unwrap_or(self.base_back));
+        }
+        for &sp in &layout.spacer_indices {
+            idx[sp] = res_idx(self.spacer);
+        }
+        idx
+    }
+
+    fn flank_bonus(&self, flank_mode: TriadFlankMode) -> f64 {
+        let mut pos_l = 0usize;
+        let mut neg_r = 0usize;
+        let mut pos_any = 0usize;
+        let mut neg_any = 0usize;
+        let mut comp_pairs = 0usize;
+
+        for t in 0..4 {
+            let ql = self.left_overrides[t].map_or(0, residue_formal_charge);
+            let qr = self.right_overrides[t].map_or(0, residue_formal_charge);
+            if ql > 0 {
+                pos_l += 1;
+                pos_any += 1;
+            } else if ql < 0 {
+                neg_any += 1;
+            }
+            if qr < 0 {
+                neg_r += 1;
+                neg_any += 1;
+            } else if qr > 0 {
+                pos_any += 1;
+            }
+            if ql * qr < 0 {
+                comp_pairs += 1;
+            }
+        }
+        match flank_mode {
+            TriadFlankMode::ParallelBias => {
+                (comp_pairs as f64) + 0.3 * ((pos_l.min(neg_r)) as f64)
+            }
+            TriadFlankMode::MixedFlank => {
+                let both_signs = if pos_any > 0 && neg_any > 0 { 1.0 } else { 0.0 };
+                0.5 * ((pos_any + neg_any).min(4) as f64) + both_signs
+            }
+        }
+    }
+}
+
+struct TriadStage1Hit {
+    indices: Vec<usize>,
+    motif: String,
+    small_outer_score: f64,
+    surr_tgt: f64,
+    surr_gap: f64,
+    obj_score: f64,
+}
+
+fn generate_stage1_triad_class(
+    layout: &TriadLayout,
+    center_class: TriadCenterClass,
+    flank_mode: TriadFlankMode,
+    surrogate: &PairSurrogateModel,
+    config: &TriadWorkflowConfig,
+    rng: &mut ChaCha8Rng,
+) -> Vec<TriadStage1Hit> {
+    let pos_choices: Vec<CanonicalResidue> = if config.exclude_arg {
+        vec![CanonicalResidue::Lys]
+    } else {
+        vec![CanonicalResidue::Lys, CanonicalResidue::Arg]
+    };
+    let mut all_charged = pos_choices.clone();
+    all_charged.extend_from_slice(&NEG_CHARGED);
+
+    let ext_spacer_choices: Vec<CanonicalResidue> = POLAR_EXTERIOR
+        .iter()
+        .copied()
+        .filter(|&a| !config.exclude_arg || a != CanonicalResidue::Arg)
+        .collect();
+    let center_choices = center_class.allowed_center_residues();
+
+    let mut chrom = TriadChromosome {
+        outer_left: *SMALL_OUTER.choose(rng).unwrap(),
+        center: *center_choices.choose(rng).unwrap(),
+        outer_right: *SMALL_OUTER.choose(rng).unwrap(),
+        base_left: *UNCHARGED_EXT.choose(rng).unwrap(),
+        base_right: *UNCHARGED_EXT.choose(rng).unwrap(),
+        base_back: *UNCHARGED_EXT.choose(rng).unwrap(),
+        left_overrides: [None; 4],
+        right_overrides: [None; 4],
+        back_overrides: [None; 4],
+        spacer: *UNCHARGED_EXT.choose(rng).unwrap(),
+    };
+
+    for t in 0..4 {
+        if rng.random_bool(0.5) {
+            chrom.left_overrides[t] = Some(match flank_mode {
+                TriadFlankMode::ParallelBias => *pos_choices.choose(rng).unwrap(),
+                TriadFlankMode::MixedFlank => *all_charged.choose(rng).unwrap(),
+            });
+        }
+        if rng.random_bool(0.5) {
+            chrom.right_overrides[t] = Some(match flank_mode {
+                TriadFlankMode::ParallelBias => *NEG_CHARGED.choose(rng).unwrap(),
+                TriadFlankMode::MixedFlank => *all_charged.choose(rng).unwrap(),
+            });
+        }
+    }
+
+    let eval_chrom = |c: &TriadChromosome| -> Option<TriadStage1Hit> {
+        let idx = c.assemble(layout);
+        let net_q = net_charge_of(&idx);
+        if !(-2..=4).contains(&net_q) {
+            return None;
+        }
+        let (st, sd) = surrogate.evaluate_indices(&idx, config.target_params.handedness);
+        let surr_gap = sd - st;
+        let outer_bonus = c.small_outer_score(config.small_outer_bonus);
+        let flank_b = c.flank_bonus(flank_mode);
+        let obj_score = st
+            - config.monomer_specificity_weight * surr_gap
+            - outer_bonus
+            - config.flank_charge_weight * flank_b;
+        Some(TriadStage1Hit {
+            indices: idx,
+            motif: c.motif_code(),
+            small_outer_score: outer_bonus,
+            surr_tgt: st,
+            surr_gap,
+            obj_score,
+        })
+    };
+
+    for _ in 0..120 {
+        if eval_chrom(&chrom).is_some() {
+            break;
+        }
+        for t in 0..4 {
+            chrom.left_overrides[t] = None;
+            chrom.right_overrides[t] = None;
+            chrom.back_overrides[t] = None;
+        }
+        chrom.left_overrides[1] = Some(*pos_choices.choose(rng).unwrap());
+        chrom.right_overrides[1] = Some(*NEG_CHARGED.choose(rng).unwrap());
+        chrom.spacer = *UNCHARGED_EXT.choose(rng).unwrap();
+    }
+
+    let Some(mut cur) = eval_chrom(&chrom) else {
+        return Vec::new();
+    };
+    let mut archive = vec![TriadStage1Hit {
+        indices: cur.indices.clone(),
+        motif: cur.motif.clone(),
+        small_outer_score: cur.small_outer_score,
+        surr_tgt: cur.surr_tgt,
+        surr_gap: cur.surr_gap,
+        obj_score: cur.obj_score,
+    }];
+
+    let t_start = 4.0_f64;
+    let t_end = 0.05_f64;
+    let denom = (config.sa_steps.max(2) - 1) as f64;
+
+    for step in 0..config.sa_steps {
+        let temp = t_start * (t_end / t_start).powf(step as f64 / denom);
+        let mut next = chrom.clone();
+        let mv: f64 = rng.random();
+
+        if mv < 0.20 {
+            if rng.random_bool(0.5) {
+                next.outer_left = *SMALL_OUTER.choose(rng).unwrap();
+            } else {
+                next.outer_right = *SMALL_OUTER.choose(rng).unwrap();
+            }
+        } else if mv < 0.35 {
+            next.center = *center_choices.choose(rng).unwrap();
+        } else if mv < 0.55 {
+            match rng.random_range(0..3) {
+                0 => next.base_left = *UNCHARGED_EXT.choose(rng).unwrap(),
+                1 => next.base_right = *UNCHARGED_EXT.choose(rng).unwrap(),
+                _ => next.base_back = *UNCHARGED_EXT.choose(rng).unwrap(),
+            }
+        } else if mv < 0.95 || layout.spacer_indices.is_empty() {
+            let t = rng.random_range(0..4);
+            match rng.random_range(0..3) {
+                0 => {
+                    next.left_overrides[t] = if rng.random_bool(0.45) {
+                        None
+                    } else {
+                        Some(match flank_mode {
+                            TriadFlankMode::ParallelBias => *pos_choices.choose(rng).unwrap(),
+                            TriadFlankMode::MixedFlank => *all_charged.choose(rng).unwrap(),
+                        })
+                    };
+                }
+                1 => {
+                    next.right_overrides[t] = if rng.random_bool(0.45) {
+                        None
+                    } else {
+                        Some(match flank_mode {
+                            TriadFlankMode::ParallelBias => *NEG_CHARGED.choose(rng).unwrap(),
+                            TriadFlankMode::MixedFlank => *all_charged.choose(rng).unwrap(),
+                        })
+                    };
+                }
+                _ => {
+                    next.back_overrides[t] = if rng.random_bool(0.6) {
+                        None
+                    } else {
+                        Some(*all_charged.choose(rng).unwrap())
+                    };
+                }
+            }
+        } else {
+            next.spacer = *ext_spacer_choices.choose(rng).unwrap();
+        }
+
+        let Some(next_hit) = eval_chrom(&next) else {
+            continue;
+        };
+        let delta = next_hit.obj_score - cur.obj_score;
+        if delta <= 0.0 || rng.random::<f64>() < (-delta / temp).exp() {
+            chrom = next;
+            archive.push(TriadStage1Hit {
+                indices: next_hit.indices.clone(),
+                motif: next_hit.motif.clone(),
+                small_outer_score: next_hit.small_outer_score,
+                surr_tgt: next_hit.surr_tgt,
+                surr_gap: next_hit.surr_gap,
+                obj_score: next_hit.obj_score,
+            });
+            cur = next_hit;
+        }
+    }
+
+    archive
+}
+
+struct TriadSeed {
+    center_class: TriadCenterClass,
+    flank_mode: TriadFlankMode,
+    triad_motif: String,
+    small_outer_score: f64,
+    seq: Sequence,
+    seq_with_caps: String,
+    left_flank_codes: String,
+    right_flank_codes: String,
+    net_q: i32,
+    aligned_phi_deg: f64,
+    surr_tgt: f64,
+    surr_gap: f64,
+    e_r: f64,
+    e_l: f64,
+    hand_gap: f64,
+}
+
+fn coarse_grid_for_triad_state(
+    state: &OligomerState,
+    phi_center: f64,
+    params: &HelixParams,
+) -> (Vec<(f64, f64, f64)>, f64) {
+    let r0 = estimated_major_radius_for_sym(state.symmetry, params);
+    let r_min_safe = r_min_safe_for_sym(state.symmetry, params);
+    let radii = [
+        (r0 - 1.5).max(r_min_safe + 0.1),
+        r0.max(r_min_safe + 0.4),
+        (r0 + 1.5).max(r_min_safe + 0.8),
+        (r0 + 3.0).max(r_min_safe + 1.2),
+    ];
+    let pitches = [-140.0, -320.0, 900.0, 260.0];
+    let phis: Vec<f64> = if state.num_chains() == 2 {
+        vec![phi_center - 45.0, phi_center, phi_center + 45.0]
+    } else {
+        vec![phi_center]
+    };
+
+    let mut grid = Vec::with_capacity(radii.len() * pitches.len() * phis.len());
+    for &r in &radii {
+        for &p in &pitches {
+            for &ph in &phis {
+                grid.push((r, p, ph));
+            }
+        }
+    }
+    (grid, r_min_safe)
+}
+
+fn summarize_triad_coarse_state_scores(
+    states: &[OligomerState],
+    best_coarse: &HashMap<(usize, usize), (f64, f64, f64, f64)>,
+    cand_idx: usize,
+    seed_e_r: f64,
+) -> (f64, f64) {
+    let mut tgt_best = f64::INFINITY;
+    let mut comp_best = f64::INFINITY;
+    for (si, st) in states.iter().enumerate() {
+        let de = best_coarse.get(&(cand_idx, si)).map_or(f64::INFINITY, |v| {
+            v.3 / (st.num_chains() as f64) - seed_e_r
+        });
+        if is_trimer_tetramer_target(st) {
+            if de < tgt_best {
+                tgt_best = de;
+            }
+        } else if de < comp_best {
+            comp_best = de;
+        }
+    }
+    let gap = if tgt_best.is_finite() && comp_best.is_finite() {
+        comp_best - tgt_best
+    } else {
+        0.0
+    };
+    (tgt_best, gap)
+}
+
+fn run_triad_workflow_inner<F: ForceField + ?Sized>(
+    config: &TriadWorkflowConfig,
+    surrogate: &PairSurrogateModel,
+    ff: &F,
+    energy_opts: &EnergyOptions,
+    daspr_cfg: &DasprConfig,
+) -> Result<TriadWorkflowReport, OligomerError> {
+    let layout = TriadLayout::build(config.schedule)?;
+    let mut class_jobs = Vec::new();
+    for &cc in &config.center_classes {
+        for &fm in &config.flank_modes {
+            class_jobs.push((cc, fm));
+        }
+    }
+
+    struct RawTriadHit {
+        center_class: TriadCenterClass,
+        flank_mode: TriadFlankMode,
+        motif: String,
+        small_outer_score: f64,
+        indices: Vec<usize>,
+        seq_core: String,
+        surr_tgt: f64,
+        surr_gap: f64,
+        obj_score: f64,
+    }
+
+    let mut raw_hits = Vec::new();
+    for (c_idx, &(cc, fm)) in class_jobs.iter().enumerate() {
+        let class_samples: Vec<TriadStage1Hit> = (0..config.sa_restarts_per_class)
+            .into_par_iter()
+            .flat_map(|r_idx| {
+                let seed = config.seed
+                    ^ ((c_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    ^ ((r_idx as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                let mut rng = ChaCha8Rng::seed_from_u64(seed);
+                generate_stage1_triad_class(&layout, cc, fm, surrogate, config, &mut rng)
+            })
+            .collect();
+
+        for h in class_samples {
+            let seq_core =
+                indices_to_sequence(&h.indices, config.n_cap, config.c_cap).to_daspr_string();
+            raw_hits.push(RawTriadHit {
+                center_class: cc,
+                flank_mode: fm,
+                motif: h.motif,
+                small_outer_score: h.small_outer_score,
+                indices: h.indices,
+                seq_core,
+                surr_tgt: h.surr_tgt,
+                surr_gap: h.surr_gap,
+                obj_score: h.obj_score,
+            });
+        }
+    }
+
+    raw_hits.sort_by(|a, b| {
+        a.obj_score
+            .total_cmp(&b.obj_score)
+            .then_with(|| a.seq_core.cmp(&b.seq_core))
+    });
+    let mut seen_idx = HashSet::new();
+    let deduped: Vec<RawTriadHit> = raw_hits
+        .into_iter()
+        .filter(|h| seen_idx.insert(h.indices.clone()))
+        .collect();
+
+    let stage2_target = (config.coarse_pool_size * 2).max(16);
+    let pre_div = DiversityConfig {
+        max_seq_identity: (config.max_seq_identity + 0.05).min(0.92),
+        require_distinct_interface: true,
+        min_per_stratum: (stage2_target / class_jobs.len().max(1)).max(1),
+    };
+    let mut stage2_pool = select_diverse_top_n(
+        deduped,
+        stage2_target,
+        &pre_div,
+        |h| h.seq_core.as_str(),
+        |h| format!("{}:{}", h.center_class.label(), h.motif),
+        |h| format!("{}:{}", h.center_class.label(), h.flank_mode.label()),
+    );
+    if stage2_pool.is_empty() {
+        return Err(OligomerError::Evaluation(
+            "Stage 1 produced zero valid repetitive triad candidates".to_string(),
+        ));
+    }
+
+    // Stage 2: Parallel 3D right/left monomer gating
+    let decoy_params = config.target_params.mirror_enantiomer();
+    let aligned_phi = layout.aligned_phi_c_alpha_deg(&config.target_params);
+    let mut seeds: Vec<TriadSeed> = stage2_pool
+        .drain(..)
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .filter_map(|h| {
+            let seq = indices_to_sequence(&h.indices, config.n_cap, config.c_cap);
+            let (e_r, e_l) = score_monomer_right_left_3d(
+                &seq,
+                &config.target_params,
+                &decoy_params,
+                ff,
+                energy_opts,
+                daspr_cfg,
+            )
+            .ok()?;
+            Some(TriadSeed {
+                left_flank_codes: format_sector_codes(&layout.left_flank_indices, &h.indices),
+                right_flank_codes: format_sector_codes(&layout.right_flank_indices, &h.indices),
+                net_q: net_charge_of(&h.indices),
+                aligned_phi_deg: aligned_phi,
+                center_class: h.center_class,
+                flank_mode: h.flank_mode,
+                triad_motif: h.motif,
+                small_outer_score: h.small_outer_score,
+                seq_with_caps: format_capped_sequence(&seq),
+                seq,
+                surr_tgt: h.surr_tgt,
+                surr_gap: h.surr_gap,
+                e_r,
+                e_l,
+                hand_gap: e_l - e_r,
+            })
+        })
+        .collect();
+
+    if seeds.is_empty() {
+        return Err(OligomerError::Evaluation(
+            "failed to evaluate any repetitive triad monomers in 3D".to_string(),
+        ));
+    }
+
+    seeds.sort_by(|a, b| {
+        let ga = a.hand_gap >= config.min_monomer_hand_gap;
+        let gb = b.hand_gap >= config.min_monomer_hand_gap;
+        gb.cmp(&ga)
+            .then_with(|| {
+                let sa = a.e_r
+                    - config.monomer_specificity_weight * a.hand_gap
+                    - a.small_outer_score;
+                let sb = b.e_r
+                    - config.monomer_specificity_weight * b.hand_gap
+                    - b.small_outer_score;
+                sa.total_cmp(&sb)
+            })
+            .then_with(|| a.seq_with_caps.cmp(&b.seq_with_caps))
+    });
+
+    let stage2_div = DiversityConfig {
+        max_seq_identity: config.max_seq_identity,
+        require_distinct_interface: true,
+        min_per_stratum: (config.coarse_pool_size / class_jobs.len().max(1)).max(1),
+    };
+    seeds = select_diverse_top_n(
+        seeds,
+        config.coarse_pool_size,
+        &stage2_div,
+        |s| s.seq_with_caps.as_str(),
+        |s| format!("{}:{}", s.center_class.label(), s.triad_motif),
+        |s| format!("{}:{}", s.center_class.label(), s.flank_mode.label()),
+    );
+
+    if let Some(shard) = config.shard {
+        seeds = seeds
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, _)| shard.contains(*idx + 1))
+            .map(|(_, s)| s)
+            .collect();
+        if seeds.is_empty() {
+            return Ok(TriadWorkflowReport {
+                schedule: config.schedule,
+                monomers: Vec::new(),
+                de_evaluations: Vec::new(),
+            });
+        }
+    }
+
+    // Stage 3A: Flat-parallel coarse (radius, pitch, phi) multi-state grid
+    let mut coarse_jobs = Vec::new();
+    for (ci, seed) in seeds.iter().enumerate() {
+        for (si, state) in config.states.iter().enumerate() {
+            let (grid, _) =
+                coarse_grid_for_triad_state(state, seed.aligned_phi_deg, &config.target_params);
+            for (r, p, ph) in grid {
+                coarse_jobs.push((ci, si, seed, state, r, p, ph));
+            }
+        }
+    }
+
+    type CoarsePoint = ((usize, usize), Option<(f64, f64, f64, f64)>);
+    let coarse_raw: Vec<CoarsePoint> = coarse_jobs
+        .into_par_iter()
+        .map(|(ci, si, seed, state, r, p, ph)| {
+            let eval = || -> Option<(f64, f64, f64, f64)> {
+                let spec = BundleSpec {
+                    symmetry: state.symmetry,
+                    keep_gly: true,
+                    pack: true,
+                    helices: vec![HelixPlacementParams {
+                        sequence: seed.seq_with_caps.clone(),
+                        bundle_radius: r,
+                        pitch: Some(p),
+                        phi_c_alpha_deg: ph,
+                        azimuth_deg: None,
+                        z_offset: 0.0,
+                        orientation: Orientation::Parallel,
+                        twist_mode: TwistMode::UncoupledLabFrame,
+                        minor_params: config.target_params.clone(),
+                        chain_id: None,
+                    }],
+                };
+                let bundle = build_bundle(&spec).ok()?;
+                if bundle.min_interchain_ca_distance().is_some_and(|d| d < 3.5) {
+                    return None;
+                }
+                let seqs = bundle_target_sequences(&spec).ok()?;
+                let st = pack_bundle_to_structure(&bundle, &seqs, daspr_cfg).ok()?;
+                let rep = evaluate_bundle(&st, ff, energy_opts);
+                Some((r, p, ph, rep.internal.total))
+            };
+            ((ci, si), eval())
+        })
+        .collect();
+
+    let mut best_coarse: HashMap<(usize, usize), (f64, f64, f64, f64)> = HashMap::new();
+    for (key, res) in coarse_raw {
+        if let Some((r, p, ph, e)) = res {
+            best_coarse
+                .entry(key)
+                .and_modify(|cur| {
+                    if e < cur.3 {
+                        *cur = (r, p, ph, e);
+                    }
+                })
+                .or_insert((r, p, ph, e));
+        }
+    }
+
+    let mut coarse_target_assoc = vec![f64::INFINITY; seeds.len()];
+    let mut coarse_sel_gap = vec![0.0_f64; seeds.len()];
+    for (ci, seed) in seeds.iter().enumerate() {
+        let (tgt, gap) =
+            summarize_triad_coarse_state_scores(&config.states, &best_coarse, ci, seed.e_r);
+        coarse_target_assoc[ci] = tgt;
+        coarse_sel_gap[ci] = gap;
+    }
+
+    let mut ranked: Vec<usize> = (0..seeds.len()).collect();
+    ranked.sort_by(|&a, &b| {
+        let sa = coarse_target_assoc[a] - 0.35 * coarse_sel_gap[a];
+        let sb = coarse_target_assoc[b] - 0.35 * coarse_sel_gap[b];
+        sa.total_cmp(&sb).then_with(|| a.cmp(&b))
+    });
+
+    let promo_div = DiversityConfig {
+        max_seq_identity: config.max_seq_identity,
+        require_distinct_interface: true,
+        min_per_stratum: (config.top_de / class_jobs.len().max(1)).max(1),
+    };
+    let promo_items: Vec<(usize, String, String, String)> = ranked
+        .iter()
+        .map(|&ci| {
+            let s = &seeds[ci];
+            (
+                ci,
+                s.seq_with_caps.clone(),
+                format!("{}:{}", s.center_class.label(), s.triad_motif),
+                format!("{}:{}", s.center_class.label(), s.flank_mode.label()),
+            )
+        })
+        .collect();
+    let mut promoted: Vec<usize> = select_diverse_top_n(
+        promo_items,
+        config.top_de,
+        &promo_div,
+        |item| item.1.as_str(),
+        |item| item.2.clone(),
+        |item| item.3.clone(),
+    )
+    .into_iter()
+    .map(|(ci, _, _, _)| ci)
+    .collect();
+    if promoted.len() < config.top_de {
+        for &ci in &ranked {
+            if promoted.len() >= config.top_de {
+                break;
+            }
+            if !promoted.contains(&ci) {
+                promoted.push(ci);
+            }
+        }
+    }
+    let promoted_set: HashSet<usize> = promoted.iter().copied().collect();
+
+    // Stage 3B: Resumable full DE refinement across [C2, D1, C3, D2, C4, C5, C6, D3]
+    let store = match &config.checkpoint_dir {
+        Some(dir) => Some(
+            CheckpointStore::open(dir)
+                .map_err(|e| OligomerError::Evaluation(format!("checkpoint open failed: {e}")))?,
+        ),
+        None => None,
+    };
+    let sched_tag = config.schedule.label();
+    let shard_tag = config
+        .shard
+        .map_or_else(|| "all".to_string(), |s| s.file_tag());
+    let ckpt_prefix = format!("stage3b_triad_{sched_tag}");
+    let ckpt_file = format!("{ckpt_prefix}_{shard_tag}.jsonl");
+
+    let mut cached_de: HashMap<(String, String), (usize, TriadOligomerEval)> = HashMap::new();
+    if config.resume
+        && let Some(st) = &store
+    {
+        let seq_to_ci: HashMap<&str, usize> = promoted
+            .iter()
+            .map(|&ci| (seeds[ci].seq_with_caps.as_str(), ci))
+            .collect();
+        let records: Vec<TriadDeCheckpointRecord> = if config.shard.is_some() {
+            st.read_jsonl(&ckpt_file)
+                .map_err(|e| OligomerError::Evaluation(e.to_string()))?
+        } else {
+            st.read_jsonl_prefix(&ckpt_prefix)
+                .map_err(|e| OligomerError::Evaluation(e.to_string()))?
+        };
+        for mut rec in records {
+            if let Some(&ci) = seq_to_ci.get(rec.sequence_with_caps.as_str()) {
+                rec.eval.candidate_id = ci + 1;
+                rec.eval.best_pdb = rec.best_pdb;
+                cached_de.insert((rec.sequence_with_caps, rec.state_label), (ci, rec.eval));
+            }
+        }
+    }
+
+    let mut de_jobs = Vec::with_capacity(promoted.len() * config.states.len());
+    for &ci in &promoted {
+        let seed = &seeds[ci];
+        for (si, state) in config.states.iter().enumerate() {
+            if !cached_de.contains_key(&(seed.seq_with_caps.clone(), state.label.clone())) {
+                de_jobs.push((ci, si, seed, state));
+            }
+        }
+    }
+
+    let new_de: Vec<Option<(usize, TriadOligomerEval)>> = de_jobs
+        .into_par_iter()
+        .map(|(ci, si, seed, state)| {
+            let cand_id = ci + 1;
+            let (coarse_r, coarse_p, coarse_phi, _) =
+                best_coarse.get(&(ci, si)).copied().unwrap_or_else(|| {
+                    (
+                        estimated_major_radius_for_sym(state.symmetry, &config.target_params),
+                        -140.0,
+                        seed.aligned_phi_deg,
+                        f64::INFINITY,
+                    )
+                });
+            let r_min_safe = r_min_safe_for_sym(state.symmetry, &config.target_params);
+            let coarse_r_safe = coarse_r.max(r_min_safe + 0.3);
+            let r_half = (coarse_r_safe - r_min_safe).clamp(0.4, 2.0);
+            let pitch_half = if coarse_p.abs() > 450.0 { 450.0 } else { 150.0 };
+            let phi_half = if state.num_chains() == 2 { 180.0 } else { 45.0 };
+            let z_param = match state.symmetry {
+                Symmetry::Dn(_) => ParamValue::dynamic(0.0, 3.0),
+                _ => ParamValue::fixed(0.0),
+            };
+
+            let opt_spec = OptimizeSpec {
+                symmetry: state.symmetry,
+                objective: OptObjective::Internal,
+                keep_gly: true,
+                de: DeConfig {
+                    pop_size: config.de_pop_size,
+                    generations: config.de_generations,
+                    cxpb: 0.7,
+                    diff_weight: 0.5,
+                    neighbours: None,
+                    seed: config.seed ^ ((cand_id as u64 * 179) + si as u64),
+                    threads: None,
+                    store_history: false,
+                    early_stop_patience: config.early_stop_patience,
+                    ..DeConfig::default()
+                },
+                helices: vec![OptHelixSpec {
+                    sequence: seed.seq_with_caps.clone(),
+                    bundle_radius: ParamValue::dynamic(coarse_r_safe, r_half),
+                    pitch: Some(ParamValue::dynamic(coarse_p, pitch_half)),
+                    phi_c_alpha_deg: ParamValue::dynamic(coarse_phi, phi_half),
+                    azimuth_deg: None,
+                    z_offset: z_param,
+                    residues_per_turn: None,
+                    orientation: Orientation::Parallel,
+                    twist_mode: TwistMode::UncoupledLabFrame,
+                    minor_params: config.target_params.clone(),
+                    chain_id: None,
+                }],
+                ..OptimizeSpec::default()
+            };
+
+            let opt_res = match optimize_bundle(&opt_spec, ff, energy_opts, daspr_cfg) {
+                Ok(res) => res,
+                Err(err) => {
+                    eprintln!(
+                        "warning: skipping triad cand #{cand_id:02} state {} DE ({err})",
+                        state.label
+                    );
+                    return None;
+                }
+            };
+            let m_chains = state.num_chains();
+            let conv: ConvergenceStats = opt_res.convergence_diagnostics(
+                m_chains,
+                3,
+                config.tail_drop_tol_per_chain,
+                config.last_drop_tol_per_chain,
+            );
+            let st = ScoredStructure::from_pdb_str(&opt_res.best_pdb).ok()?;
+            let sasa = compute_buried_sasa(&st, ff, 1.4, 92);
+            let h0 = &opt_res.best_spec.helices[0];
+            let e_int = opt_res.best_energy.internal.total;
+            let e_per_chain = e_int / (m_chains as f64);
+
+            let ev = TriadOligomerEval {
+                candidate_id: cand_id,
+                sequence_with_caps: seed.seq_with_caps.clone(),
+                schedule: config.schedule,
+                center_class: seed.center_class,
+                flank_mode: seed.flank_mode,
+                triad_motif: seed.triad_motif.clone(),
+                state_label: state.label.clone(),
+                num_chains: m_chains,
+                is_parallel: state.is_parallel(),
+                is_target_state: is_trimer_tetramer_target(state),
+                coarse_best_radius: coarse_r,
+                coarse_best_pitch: coarse_p,
+                opt_radius: h0.bundle_radius,
+                opt_pitch: h0.pitch.unwrap_or(0.0),
+                opt_phi_c_alpha_deg: h0.phi_c_alpha_deg,
+                opt_z_offset: h0.z_offset,
+                min_interchain_ca_dist: measure_min_ca_distance(&opt_res.best_spec),
+                buried_total_sasa_per_chain: sasa.buried_total_per_chain,
+                buried_sc_hydro_sasa_per_chain: sasa.buried_sc_hydro_per_chain,
+                buried_sc_hydro_fraction: sasa.buried_sc_hydro_fraction,
+                e_bundle_internal: e_int,
+                e_per_chain,
+                de_assoc_per_chain: e_per_chain - seed.e_r,
+                e_inter_per_chain: opt_res.best_energy.interaction.total / (m_chains as f64),
+                still_minimizing: conv.still_minimizing,
+                tail_drop_per_chain: conv.tail_drop_per_chain,
+                last_gen_drop_per_chain: conv.last_gen_drop_per_chain,
+                final_pop_std_per_chain: conv.final_pop_std_per_chain,
+                boundary_hits: conv.boundary_hits,
+                best_pdb: opt_res.best_pdb,
+            };
+            if let Some(ckpt) = &store {
+                let rec = TriadDeCheckpointRecord {
+                    sequence_with_caps: ev.sequence_with_caps.clone(),
+                    state_label: ev.state_label.clone(),
+                    eval: ev.clone(),
+                    best_pdb: ev.best_pdb.clone(),
+                };
+                let _ = ckpt.append_jsonl(&ckpt_file, &rec);
+            }
+            Some((ci, ev))
+        })
+        .collect();
+
+    let mut de_evals_out = Vec::with_capacity(promoted.len() * config.states.len());
+    let mut de_by_cand: HashMap<usize, Vec<TriadOligomerEval>> = HashMap::new();
+    for (_, (ci, ev)) in cached_de {
+        de_evals_out.push(ev.clone());
+        de_by_cand.entry(ci).or_default().push(ev);
+    }
+    for (ci, ev) in new_de.into_iter().flatten() {
+        de_evals_out.push(ev.clone());
+        de_by_cand.entry(ci).or_default().push(ev);
+    }
+
+    let mut monomers_out = Vec::with_capacity(seeds.len());
+    for (ci, seed) in seeds.iter().enumerate() {
+        let (best_tgt_st, tgt_de, best_comp_st, comp_de, sel_gap) =
+            if let Some(evals) = de_by_cand.get(&ci) {
+                let tgt = evals
+                    .iter()
+                    .filter(|e| e.is_target_state)
+                    .min_by(|a, b| a.de_assoc_per_chain.total_cmp(&b.de_assoc_per_chain));
+                let comp = evals
+                    .iter()
+                    .filter(|e| !e.is_target_state)
+                    .min_by(|a, b| a.de_assoc_per_chain.total_cmp(&b.de_assoc_per_chain));
+                let t_de = tgt.map_or(f64::NAN, |e| e.de_assoc_per_chain);
+                let c_de = comp.map_or(f64::NAN, |e| e.de_assoc_per_chain);
+                let gap = if t_de.is_finite() && c_de.is_finite() {
+                    c_de - t_de
+                } else {
+                    0.0
+                };
+                (
+                    tgt.map_or_else(|| "none".to_string(), |e| e.state_label.clone()),
+                    t_de,
+                    comp.map_or_else(|| "none".to_string(), |e| e.state_label.clone()),
+                    c_de,
+                    gap,
+                )
+            } else {
+                (
+                    "coarse_only".to_string(),
+                    coarse_target_assoc[ci],
+                    "coarse_only".to_string(),
+                    f64::NAN,
+                    coarse_sel_gap[ci],
+                )
+            };
+
+        monomers_out.push(TriadMonomerCandidate {
+            candidate_id: ci + 1,
+            sequence_with_caps: seed.seq_with_caps.clone(),
+            sequence_core: seed.seq.to_daspr_string(),
+            schedule: config.schedule,
+            center_class: seed.center_class,
+            flank_mode: seed.flank_mode,
+            triad_motif: seed.triad_motif.clone(),
+            left_flank_codes: seed.left_flank_codes.clone(),
+            right_flank_codes: seed.right_flank_codes.clone(),
+            net_charge: seed.net_q,
+            aligned_phi_deg: seed.aligned_phi_deg,
+            surr_target_de: seed.surr_tgt,
+            surr_hand_gap: seed.surr_gap,
+            e_3d_right: seed.e_r,
+            e_3d_left_decoy: seed.e_l,
+            e_3d_hand_gap: seed.hand_gap,
+            passed_hand_gate: seed.hand_gap >= config.min_monomer_hand_gap,
+            promoted_to_de: promoted_set.contains(&ci),
+            coarse_target_de_assoc: coarse_target_assoc[ci],
+            coarse_selectivity_gap: coarse_sel_gap[ci],
+            best_target_state: best_tgt_st,
+            target_assoc_per_chain: tgt_de,
+            best_competitor_state: best_comp_st,
+            competitor_assoc_per_chain: comp_de,
+            selectivity_gap: sel_gap,
+        });
+    }
+
+    Ok(TriadWorkflowReport {
+        schedule: config.schedule,
+        monomers: monomers_out,
+        de_evaluations: de_evals_out,
+    })
+}
+
+/// Runs the repetitive 3-residue hydrophobic triad trimer/tetramer (`C3`, `C4`, `D2`) workflow.
+pub fn design_repeat_triad_oligomers<F: ForceField + ?Sized>(
+    config: &TriadWorkflowConfig,
+    surrogate: Option<&PairSurrogateModel>,
+    ff: &F,
+    energy_opts: &EnergyOptions,
+    daspr_cfg: &DasprConfig,
+) -> Result<TriadWorkflowReport, OligomerError> {
+    validate_config(config)?;
+    resolve_daspr_available(daspr_cfg)?;
+
+    let owned_surrogate;
+    let model = match surrogate {
+        Some(s) => s,
+        None => {
+            let probe_cfg = ProbeConfig {
+                minor_params: config.target_params.clone(),
+                anchor: AnchorParity::Both,
+                threads: config.threads,
+                ..ProbeConfig::default()
+            };
+            let report = probe_pair_interactions(&probe_cfg, ff, energy_opts, daspr_cfg)
+                .map_err(|e| OligomerError::Design(crate::design::DesignError::Probe(e)))?;
+            owned_surrogate =
+                PairSurrogateModel::from_probe_report(&report, config.target_params.handedness)?;
+            &owned_surrogate
+        }
+    };
+
+    if let Some(threads) = config.threads {
+        if threads == 0 {
+            return Err(OligomerError::InvalidConfig(
+                "threads must be >= 1".to_string(),
+            ));
+        }
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(|e| OligomerError::Evaluation(e.to_string()))?;
+        pool.install(|| run_triad_workflow_inner(config, model, ff, energy_opts, daspr_cfg))
+    } else {
+        run_triad_workflow_inner(config, model, ff, energy_opts, daspr_cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn triad_layout_6x4_and_6766_positions_and_symmetric_stagger() {
+        let l6x4 = TriadLayout::build(RepeatSchedule::Repeat6x4).unwrap();
+        assert_eq!(l6x4.length, 24);
+        assert_eq!(l6x4.outer_left_indices, vec![1, 7, 13, 19]);
+        assert_eq!(l6x4.center_indices, vec![2, 8, 14, 20]);
+        assert_eq!(l6x4.outer_right_indices, vec![3, 9, 15, 21]);
+        assert!(l6x4.spacer_indices.is_empty());
+
+        let l6766 = TriadLayout::build(RepeatSchedule::Repeat6766).unwrap();
+        assert_eq!(l6766.length, 25);
+        assert_eq!(l6766.outer_left_indices, vec![1, 7, 14, 20]);
+        assert_eq!(l6766.center_indices, vec![2, 8, 15, 21]);
+        assert_eq!(l6766.outer_right_indices, vec![3, 9, 16, 22]);
+        assert_eq!(l6766.spacer_indices, vec![12]);
+        // N and C termini remain strictly exterior
+        assert!(l6766.left_flank_indices.contains(&0));
+        assert!(l6766.back_ext_indices.contains(&24));
+
+        let params = HelixParams::beta_6_3();
+        let mean = circular_mean_azimuth_rad(&l6766.center_indices, &params);
+        let dtheta =
+            params.handedness.sign() * 2.0 * std::f64::consts::PI / params.residues_per_turn;
+        let max_dev_deg = l6766
+            .center_indices
+            .iter()
+            .map(|&idx| {
+                let ang = (idx as f64) * dtheta + params.phase_offset_rad;
+                let diff = (ang - mean).sin().atan2((ang - mean).cos()).abs();
+                diff.to_degrees()
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_dev_deg <= 24.0,
+            "6,7,6,6 stagger should stay symmetrically centered within 24 deg, got {max_dev_deg:.2}"
+        );
+    }
+
+    #[test]
+    fn stage1_triad_locks_hydrophobic_triad_prefers_small_outer_and_allows_unit_charges() {
+        let model = crate::design::tests::synthetic_surrogate();
+        for schedule in [RepeatSchedule::Repeat6x4, RepeatSchedule::Repeat6766] {
+            let layout = TriadLayout::build(schedule).unwrap();
+            let cfg = TriadWorkflowConfig {
+                schedule,
+                sa_steps: 300,
+                ..TriadWorkflowConfig::default()
+            };
+            for cc in [TriadCenterClass::Aliphatic, TriadCenterClass::Aromatic] {
+                for fm in [TriadFlankMode::ParallelBias, TriadFlankMode::MixedFlank] {
+                    let mut rng = ChaCha8Rng::seed_from_u64(42);
+                    let hits = generate_stage1_triad_class(&layout, cc, fm, &model, &cfg, &mut rng);
+                    assert!(!hits.is_empty(), "expected hits for {schedule:?}/{cc:?}/{fm:?}");
+                    let last = hits.last().unwrap();
+                    let net_q = net_charge_of(&last.indices);
+                    assert!((-2..=4).contains(&net_q), "bad net_q={net_q}");
+
+                    let ol0 = CHEM_GROUP_ORDER[last.indices[layout.outer_left_indices[0]]];
+                    let c0 = CHEM_GROUP_ORDER[last.indices[layout.center_indices[0]]];
+                    let or0 = CHEM_GROUP_ORDER[last.indices[layout.outer_right_indices[0]]];
+                    assert!(SMALL_OUTER.contains(&ol0), "outer_left={ol0:?}");
+                    assert!(SMALL_OUTER.contains(&or0), "outer_right={or0:?}");
+                    assert!(
+                        cc.allowed_center_residues().contains(&c0),
+                        "center={c0:?} mismatches {cc:?}"
+                    );
+                    for t in 1..4 {
+                        assert_eq!(
+                            CHEM_GROUP_ORDER[last.indices[layout.outer_left_indices[t]]], ol0
+                        );
+                        assert_eq!(CHEM_GROUP_ORDER[last.indices[layout.center_indices[t]]], c0);
+                        assert_eq!(
+                            CHEM_GROUP_ORDER[last.indices[layout.outer_right_indices[t]]], or0
+                        );
+                    }
+
+                    // Verify uncharged exterior positions in each slot share one common base residue
+                    for ext_group in [
+                        &layout.left_flank_indices,
+                        &layout.right_flank_indices,
+                        &layout.back_ext_indices,
+                    ] {
+                        let uncharged: HashSet<CanonicalResidue> = ext_group
+                            .iter()
+                            .map(|&i| CHEM_GROUP_ORDER[last.indices[i]])
+                            .filter(|&aa| residue_formal_charge(aa) == 0)
+                            .collect();
+                        assert!(
+                            uncharged.len() <= 1,
+                            "uncharged exterior base should repeat across units, got {uncharged:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn triad_target_and_selectivity_classifies_c3_c4_d2_against_dimers_and_higher() {
+        let states = default_triad_states();
+        let targets: Vec<&str> = states
+            .iter()
+            .filter(|s| is_trimer_tetramer_target(s))
+            .map(|s| s.label.as_str())
+            .collect();
+        let comps: Vec<&str> = states
+            .iter()
+            .filter(|s| !is_trimer_tetramer_target(s))
+            .map(|s| s.label.as_str())
+            .collect();
+        assert_eq!(targets, vec!["C3", "D2", "C4"]);
+        assert_eq!(comps, vec!["C2", "D1", "C5", "C6", "D3"]);
+
+        let mut best_coarse = HashMap::new();
+        for (si, st) in states.iter().enumerate() {
+            let per_chain = match st.label.as_str() {
+                "D2" => -12.0,
+                "C4" => -9.0,
+                "C2" => -7.0,
+                _ => -4.0,
+            };
+            let total = (per_chain + (-100.0)) * (st.num_chains() as f64);
+            best_coarse.insert((0, si), (10.0, -140.0, 0.0, total));
+        }
+        let (tgt, gap) = summarize_triad_coarse_state_scores(&states, &best_coarse, 0, -100.0);
+        assert!((tgt - (-12.0)).abs() < 1e-6);
+        assert!((gap - 5.0).abs() < 1e-6);
+    }
+}

@@ -58,6 +58,8 @@ pub struct CampaignManifest {
     pub num_shards: usize,
     #[serde(default)]
     pub force_field: String,
+    #[serde(default)]
+    pub repeat_mode: String,
     pub version: String,
     pub timestamp_unix: u64,
 }
@@ -83,6 +85,7 @@ impl CampaignManifest {
             shard_index,
             num_shards,
             force_field: String::new(),
+            repeat_mode: String::new(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             timestamp_unix: now,
         }
@@ -91,6 +94,12 @@ impl CampaignManifest {
     /// Stamps the manifest with the active force-field name.
     pub fn with_force_field(mut self, force_field: impl Into<String>) -> Self {
         self.force_field = force_field.into();
+        self
+    }
+
+    /// Stamps the manifest with the active repeat schedule mode.
+    pub fn with_repeat_mode(mut self, repeat_mode: impl Into<String>) -> Self {
+        self.repeat_mode = repeat_mode.into();
         self
     }
 }

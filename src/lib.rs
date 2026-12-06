@@ -26,6 +26,7 @@ pub mod pdb;
 pub mod polar_h;
 pub mod probe;
 pub mod sidechain;
+pub mod triad;
 
 pub use abcdef::{
     AbcdefDimerEval, AbcdefLayout, AbcdefMonomerCandidate, AbcdefOligomerEval, AbcdefRoleMode,
@@ -75,8 +76,8 @@ pub use input::{
 };
 pub use oligomer::{
     EdgePattern, MonomerGateCandidate, OligomerError, OligomerEval, OligomerState,
-    OligomerWorkflowConfig, OligomerWorkflowReport, SeamComposition, SeamLayout, SeamPattern,
-    SeamWidth, design_oligomers,
+    OligomerWorkflowConfig, OligomerWorkflowReport, RepeatSchedule, SeamComposition, SeamLayout,
+    SeamPattern, SeamWidth, design_oligomers,
 };
 pub use optimization::{
     ConvergenceStats, DeConfig, DeSolverResult, EvalRecord, GenerationStats, NamedParamValue,
@@ -92,4 +93,9 @@ pub use sidechain::{
     DasprBackend, DasprConfig, SidechainError, normalize_daspr_pdb, pack_bundle,
     pack_bundle_to_structure, pack_chain, pack_chain_to_structure, pack_pdb_with_daspr,
     reattach_caps_and_oxt, resolve_daspr_available, resolve_daspr_binary, resolve_scratch_dir,
+};
+pub use triad::{
+    TriadCenterClass, TriadDeCheckpointRecord, TriadFlankMode, TriadLayout, TriadMonomerCandidate,
+    TriadOligomerEval, TriadWorkflowConfig, TriadWorkflowReport, default_triad_states,
+    design_repeat_triad_oligomers, is_trimer_tetramer_target,
 };

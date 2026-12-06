@@ -65,6 +65,65 @@ pub enum SeamPattern {
     Staggered6676,
 }
 
+/// Repeat unit length schedule for repetitive oligomer sequence design.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepeatSchedule {
+    /// Unrestricted multi-turn mode (default; 30-mer).
+    #[default]
+    Free,
+    /// Four 6-residue repeat units (`6×4 = 24` residues; starts `[0, 6, 12, 18]`).
+    Repeat6x4,
+    /// Four staggered repeat units (`6, 7, 6, 6 = 25` residues; starts `[0, 6, 13, 19]`, spacer at `12`).
+    Repeat6766,
+}
+
+impl RepeatSchedule {
+    /// Short CSV/checkpoint identifier (`free`, `6x4`, or `6766`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::Repeat6x4 => "6x4",
+            Self::Repeat6766 => "6766",
+        }
+    }
+
+    /// Per-unit lengths when operating in fixed 4-repeat mode.
+    pub fn unit_lengths(self) -> Option<&'static [usize]> {
+        match self {
+            Self::Free => None,
+            Self::Repeat6x4 => Some(&[6, 6, 6, 6]),
+            Self::Repeat6766 => Some(&[6, 7, 6, 6]),
+        }
+    }
+
+    /// Zero-based starting residue index of each 6-residue repeat unit.
+    pub fn unit_starts(self) -> Option<&'static [usize]> {
+        match self {
+            Self::Free => None,
+            Self::Repeat6x4 => Some(&[0, 6, 12, 18]),
+            Self::Repeat6766 => Some(&[0, 6, 13, 19]),
+        }
+    }
+
+    /// Zero-based exterior spacer indices inserted between repeat units (`[12]` for `6,7,6,6`).
+    pub fn spacer_indices(self) -> &'static [usize] {
+        match self {
+            Self::Repeat6766 => &[12],
+            Self::Free | Self::Repeat6x4 => &[],
+        }
+    }
+
+    /// Total peptide core residue count implied by this repeat schedule (`24` or `25`).
+    pub fn total_length(self) -> Option<usize> {
+        match self {
+            Self::Free => None,
+            Self::Repeat6x4 => Some(24),
+            Self::Repeat6766 => Some(25),
+        }
+    }
+}
+
 impl SeamPattern {
     /// Short identifier string.
     pub fn label(self) -> &'static str {
