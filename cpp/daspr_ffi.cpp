@@ -169,6 +169,10 @@ int32_t daspr_pack_memory(
 
         size_t total_atoms = 0;
         for (int i = 0; i < faspr.nres; ++i) {
+            if (faspr.pdb[i].xyz.size() != faspr.pdb[i].atNames.size()) {
+                write_err(err_buf, err_cap, "dASPR residue coordinate count mismatch");
+                return -1;
+            }
             total_atoms += faspr.pdb[i].atNames.size();
         }
         if (total_atoms == 0) {

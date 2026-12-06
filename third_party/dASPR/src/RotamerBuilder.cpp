@@ -18,6 +18,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #pragma warning(disable:4305)
 #include "RotamerBuilder.h"
 #include <array>
+#include <cmath>
 #include <stdio.h>
 #include <cctype>
 
@@ -1607,14 +1608,12 @@ void RotamerBuilder::LoadBBdepRotlib2010FromBuffer(const uint8_t *data, size_t l
       throw std::runtime_error("unsupported amino acid character in rotlib lookup");
     }
     {
-      float p=phi[i]+180.;
-      int phin=(int)floor((p+5.)/10.);
-      if(phin>=36) phin-=36;
-      if(phin<0) phin=0;
-      p=psi[i]+180.;
-      int psin=(int)floor((p+5.)/10.);
-      if(psin>=36) psin-=36;
-      if(psin<0) psin=0;
+      float phi_val=IsFiniteF32(phi[i]) ? phi[i] : -60.0f;
+      float psi_val=IsFiniteF32(psi[i]) ? psi[i] : 60.0f;
+      float p=phi_val+180.;
+      int phin=((int)floor((p+5.)/10.) % 36 + 36) % 36;
+      p=psi_val+180.;
+      int psin=((int)floor((p+5.)/10.) % 36 + 36) % 36;
 
       int Xn=tables.chin[aa];
       int nrot_max=tables.rotn[aa];

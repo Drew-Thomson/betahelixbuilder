@@ -17,6 +17,8 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ********************************************************************************************************************************/
 #include "SelfEnergy.h"
 #include <array>
+#include <cmath>
+#include <limits>
 
 SelfEnergy::~SelfEnergy(){
   bestrot.clear();
@@ -258,6 +260,9 @@ float SelfEnergy::SSbondEnergyAtomAndAtom(FV1 &CA1xyz,FV1 &CB1xyz,FV1 &SG1xyz,FV
 
 float SelfEnergy::RotamerPreferenceEnergy(int site,int rot)
 {
+  if(maxProb[site]<=0.0f || probRot[site][rot]<=0.0f){
+    return 0.0f;
+  }
   float elib=-1.*log(probRot[site][rot]/maxProb[site]);
   if(elib>5.){
     elib=5.;
@@ -815,16 +820,17 @@ void SelfEnergy::EnergySidechainAndBackbone(int site,FV1 &ener)
 
 void SelfEnergy::EnergyRotamerSidechainAndFixedSidechain(int site,FV1 &ener)
 {
-  for(int i=0;i<conMap[site].size();i++){
+  for(int i=0;i<(int)conMap[site].size();i++){
     int ipair=conMap[site][i];
-    if(bestrot[ipair]==-1){
+    if(bestrot[ipair]<0 || bestrot[ipair]>=(int)sc[ipair].size()){
       continue;
     }
-    for(int j=5;j<stru[ipair].atTypes.size();j++){
-      for(int k=5;k<stru[site].atTypes.size();k++){
+    int fixed_rot=bestrot[ipair];
+    for(int j=5;j<(int)stru[ipair].atTypes.size();j++){
+      for(int k=5;k<(int)stru[site].atTypes.size();k++){
         float eij=sqrt(depth[site][k]*depth[ipair][j]);
         for(int r=0;r<nrots[site];r++){
-          float dist=Distance(sc[ipair][0][j-5],sc[site][r][k-5]);
+          float dist=Distance(sc[ipair][fixed_rot][j-5],sc[site][r][k-5]);
           //if(dist>VDW_DIST_CUT) continue;
           float rij=VDWType(atomIdx[site][k],atomIdx[ipair][j],radius[site][k]+radius[ipair][j],dist);
           ener[r]+=VDWEnergyAtomAndAtom(dist/rij,eij);
@@ -833,7 +839,7 @@ void SelfEnergy::EnergyRotamerSidechainAndFixedSidechain(int site,FV1 &ener)
     }
     //side-chain vs. side-chain polar energy
     for(int r=0;r<nrots[site];r++){
-      ener[r]+=EnergyPolarSidechainAndSidechain(site,r,ipair,0);
+      ener[r]+=EnergyPolarSidechainAndSidechain(site,r,ipair,fixed_rot);
     }
   }
 }
@@ -864,9 +870,9 @@ void SelfEnergy::CalcSelfEnergy()
     if(nrots[i]<2){
       continue;
     }
-    float emin=1e8;
-    for(int j=0;j<nrots[i];j++){
-      if(eTableSelf[i][j]<emin){
+    float emin=eTableSelf[i][0];
+    for(int j=1;j<nrots[i];j++){
+      if(IsFiniteF32(eTableSelf[i][j]) && (!IsFiniteF32(emin) || eTableSelf[i][j]<emin)){
         emin=eTableSelf[i][j];
       }
     }

@@ -19,6 +19,8 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #define UTILITY_H
 
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <vector>
 #include <string>
@@ -47,6 +49,12 @@ const float BONDDIST=2.1;
 const float PI=3.1415926;
 const float DEG2RAD=PI/180.0e0;
 const float RAD2DEG=180.0e0/PI;
+
+inline bool IsFiniteF32(float x) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &x, sizeof(bits));
+  return (bits & 0x7f800000u) != 0x7f800000u;
+}
 
 float Distance(FV1 &p1,FV1 &p2);
 float Angle(FV1 &p1,FV1 &p2,FV1 &p3);

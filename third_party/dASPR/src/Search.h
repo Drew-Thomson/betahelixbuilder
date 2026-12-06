@@ -19,6 +19,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #define SEARCH_H
 
 #include "PairEnergy.h"
+#include <cstdint>
 #include <set>
 #include <stack>
 #include <cstring>
@@ -132,6 +133,8 @@ class Solution:public PairEnergy{
 public:
   ~Solution();
   IV1 unfixres;
+  vector<vector<uint8_t> > rotAlive;
+  void PruneHighEnergyRotamers(int site);
   bool DEESearch(IV1 &pos);
   int DEEGoldstein(IV1& pos);
   int DEEsplit(IV1& pos);

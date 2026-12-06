@@ -17,6 +17,8 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ********************************************************************************************************************************/
 #pragma warning(disable:4018)
 #include "Search.h"
+#include <cmath>
+#include <limits>
 
 #ifdef DASPR_QUIET
 #define cout if (false) std::cout
@@ -288,10 +290,109 @@ int TreeDecomposition::CheckTreewidth()
 Solution::~Solution()
 {
   unfixres.clear();
+  rotAlive.clear();
+}
+
+void Solution::PruneHighEnergyRotamers(int site)
+{
+  if(site<0 || site>=nres || nrots[site]<=1 || site>=(int)rotAlive.size() || site>=(int)eTableSelf.size()){
+    return;
+  }
+  const int n=std::min(nrots[site], std::min((int)rotAlive[site].size(), (int)eTableSelf[site].size()));
+  int count_le=0;
+  for(int r=0;r<n;r++){
+    if(rotAlive[site][r]!=0 && std::isfinite(eTableSelf[site][r]) && eTableSelf[site][r]<=999.0f){
+      count_le++;
+    }
+  }
+  if(count_le>0){
+    for(int r=0;r<n;r++){
+      if(rotAlive[site][r]!=0 && (!std::isfinite(eTableSelf[site][r]) || eTableSelf[site][r]>999.0f)){
+        rotAlive[site][r]=0;
+      }
+    }
+    return;
+  }
+  int best_r=-1;
+  float emin=std::numeric_limits<float>::infinity();
+  for(int r=0;r<n;r++){
+    if(rotAlive[site][r]!=0 && std::isfinite(eTableSelf[site][r])){
+      if(best_r<0 || eTableSelf[site][r]<emin){
+        emin=eTableSelf[site][r];
+        best_r=r;
+      }
+    }
+  }
+  if(best_r<0){
+    for(int r=0;r<n;r++){
+      rotAlive[site][r]=(r==0 ? 1 : 0);
+    }
+    return;
+  }
+  for(int r=0;r<n;r++){
+    if(rotAlive[site][r]!=0 && (!std::isfinite(eTableSelf[site][r]) || eTableSelf[site][r]>emin+SEC_CUT)){
+      rotAlive[site][r]=0;
+    }
+  }
+  rotAlive[site][best_r]=1;
 }
 
 
 bool Solution::DEESearch(IV1 &pos){
+  auto finalize_round = [&](const char* label, IV1& fixres) -> bool {
+    for(int i=0;i<(int)pos.size();i++){
+      int ip=pos[i];
+      int n=0;
+      int rot=0;
+      for(int j=0;j<nrots[ip];j++){
+        if(rotAlive[ip][j]!=0){
+          rot=j;
+          n++;
+        }
+      }
+      if(n==0 && nrots[ip]>0){
+        float emin=std::numeric_limits<float>::infinity();
+        bool found=false;
+        for(int j=0;j<nrots[ip];j++){
+          float e=eTableSelf[ip][j];
+          if(std::isfinite(e) && (!found || e<emin)){
+            emin=e;
+            rot=j;
+            found=true;
+          }
+        }
+        rotAlive[ip][rot]=1;
+        n=1;
+      }
+      if(n==1){
+        nrots[ip]=1;
+        bestrot[ip]=rot;
+        fixres.push_back(ip);
+      }
+      else if(n>1){
+        unfixres.push_back(ip);
+      }
+    }
+    cout<<"#residues fixed after "<<label<<": "<<fixres.size()<<endl;
+    cout<<"#residues unfixed after "<<label<<": "<<unfixres.size()<<endl;
+    if(unfixres.empty()) return false;
+    for(int i=0;i<(int)unfixres.size();i++){
+      int ipos=unfixres[i];
+      for(int j=0;j<(int)fixres.size();j++){
+        int jpos=fixres[j];
+        if(eTablePair[ipos][jpos]==NULL)continue;
+        int rot=bestrot[jpos];
+        for(int k=0;k<nrots[ipos];k++){
+          if(rotAlive[ipos][k]!=0){
+            eTableSelf[ipos][k] += eTablePair[ipos][jpos][k][rot];
+          }
+        }
+      }
+      PruneHighEnergyRotamers(ipos);
+    }
+    return true;
+  };
+
   //DEEGoldstein
   IV1 fixres;
   int ndeadDEE=1,iterDEE=1;
@@ -301,41 +402,7 @@ bool Solution::DEESearch(IV1 &pos){
     cout<<"iter "<<iterDEE<<" DEEgoldstein eliminates "<<ndeadDEE<<" rotamers"<<endl;
     iterDEE++;
   };
-  for(int i=0;i<pos.size();i++){
-    int ip=pos[i];
-    int n=0;
-    int rot;
-    for(int j=0;j<nrots[ip];j++){
-      if(eTableSelf[ip][j]<999.){
-        rot=j;
-        n++;
-      }
-    }
-    if(n==1){
-      nrots[ip]=1;
-      bestrot[ip]=rot;
-      fixres.push_back(ip);
-    }
-    else if(n>1){
-      unfixres.push_back(ip);
-    }
-  }
-  cout<<"#residues fixed after DEE-Goldstein: "<<fixres.size()<<endl;
-  cout<<"#residues unfixed after DEE-Goldstein: "<<unfixres.size()<<endl;
-  if(unfixres.size()==0) return false;
-  for(int i=0;i<unfixres.size();i++){
-    int ipos=unfixres[i];
-    for(int j=0;j<fixres.size();j++){
-      int jpos=fixres[j];
-      if(eTablePair[ipos][jpos]==NULL)continue;
-      int rot=bestrot[jpos];
-      for(int k=0;k<nrots[ipos];k++){
-        if(eTableSelf[ipos][k]<999.){
-          eTableSelf[ipos][k] += eTablePair[ipos][jpos][k][rot];
-        }
-      }
-    }
-  }
+  if(!finalize_round("DEE-Goldstein", fixres)) return false;
 
   //DEEsplit
   pos.clear();
@@ -350,41 +417,7 @@ bool Solution::DEESearch(IV1 &pos){
     cout<<"iter "<<iterDEE<<" DEEsplit eliminates "<<ndeadDEE<<" rotamers"<<endl;
     iterDEE++;
   };
-  for(int i=0;i<pos.size();i++){
-    int ip=pos[i];
-    int n=0;
-    int rot;
-    for(int j=0;j<nrots[ip];j++){
-      if(eTableSelf[ip][j]<999.){
-        rot=j;
-        n++;
-      }
-    }
-    if(n==1){
-      nrots[ip]=1;
-      bestrot[ip]=rot;
-      fixres.push_back(ip);
-    }
-    else if(n>1){
-      unfixres.push_back(ip);
-    }
-  }
-  cout<<"#residues fixed after DEE-split: "<<fixres.size()<<endl;
-  cout<<"#residues unfixed after DEE-split: "<<unfixres.size()<<endl;
-  if(unfixres.size()==0) return false;
-  for(int i=0;i<unfixres.size();i++){
-    int ipos=unfixres[i];
-    for(int j=0;j<fixres.size();j++){
-      int jpos=fixres[j];
-      if(eTablePair[ipos][jpos]==NULL)continue;
-      int rot=bestrot[jpos];
-      for(int k=0;k<nrots[ipos];k++){
-        if(eTableSelf[ipos][k]<999.){
-          eTableSelf[ipos][k] += eTablePair[ipos][jpos][k][rot];
-        }
-      }
-    }
-  }
+  if(!finalize_round("DEE-split", fixres)) return false;
 
   //DEEGoldstein
   pos.clear();
@@ -399,41 +432,7 @@ bool Solution::DEESearch(IV1 &pos){
     cout<<"iter "<<iterDEE<<" DEEgoldstein eliminates "<<ndeadDEE<<" rotamers"<<endl;
     iterDEE++;
   };
-  for(int i=0;i<pos.size();i++){
-    int ip=pos[i];
-    int n=0;
-    int rot;
-    for(int j=0;j<nrots[ip];j++){
-      if(eTableSelf[ip][j]<999.){
-        rot=j;
-        n++;
-      }
-    }
-    if(n==1){
-      nrots[ip]=1;
-      bestrot[ip]=rot;
-      fixres.push_back(ip);
-    }
-    else if(n>1){
-      unfixres.push_back(ip);
-    }
-  }
-  cout<<"#residues fixed after DEE-Goldstein: "<<fixres.size()<<endl;
-  cout<<"#residues unfixed after DEE-Goldstein: "<<unfixres.size()<<endl;
-  if(unfixres.size()==0) return false;
-  for(int i=0;i<unfixres.size();i++){
-    int ipos=unfixres[i];
-    for(int j=0;j<fixres.size();j++){
-      int jpos=fixres[j];
-      if(eTablePair[ipos][jpos]==NULL)continue;
-      int rot=bestrot[jpos];
-      for(int k=0;k<nrots[ipos];k++){
-        if(eTableSelf[ipos][k]<999.){
-          eTableSelf[ipos][k] += eTablePair[ipos][jpos][k][rot];
-        }
-      }
-    }
-  }
+  if(!finalize_round("DEE-Goldstein", fixres)) return false;
 
   //DEEsplit
   pos.clear();
@@ -448,41 +447,7 @@ bool Solution::DEESearch(IV1 &pos){
     cout<<"iter "<<iterDEE<<" DEEsplit eliminates "<<ndeadDEE<<" rotamers"<<endl;
     iterDEE++;
   };
-  for(int i=0;i<pos.size();i++){
-    int ip=pos[i];
-    int n=0;
-    int rot;
-    for(int j=0;j<nrots[ip];j++){
-      if(eTableSelf[ip][j]<999.){
-        rot=j;
-        n++;
-      }
-    }
-    if(n==1){
-      nrots[ip]=1;
-      bestrot[ip]=rot;
-      fixres.push_back(ip);
-    }
-    else if(n>1){
-      unfixres.push_back(ip);
-    }
-  }
-  cout<<"#residues fixed after DEE-split: "<<fixres.size()<<endl;
-  cout<<"#residues unfixed after DEE-split: "<<unfixres.size()<<endl;
-  if(unfixres.size()==0) return false;
-  for(int i=0;i<unfixres.size();i++){
-    int ipos=unfixres[i];
-    for(int j=0;j<fixres.size();j++){
-      int jpos=fixres[j];
-      if(eTablePair[ipos][jpos]==NULL)continue;
-      int rot=bestrot[jpos];
-      for(int k=0;k<nrots[ipos];k++){
-        if(eTableSelf[ipos][k]<999.){
-          eTableSelf[ipos][k] += eTablePair[ipos][jpos][k][rot];
-        }
-      }
-    }
-  }
+  if(!finalize_round("DEE-split", fixres)) return false;
 
   return true;
 }
@@ -490,28 +455,39 @@ bool Solution::DEESearch(IV1 &pos){
 int Solution::DEEGoldstein(IV1& pos)
 {
   int elimination=0;
-  for(int i=0;i<pos.size();i++){
+  for(int i=0;i<(int)pos.size();i++){
     int ip=pos[i];
+    int alive_count=0;
+    for(int r=0;r<nrots[ip];r++){
+      if(rotAlive[ip][r]!=0) alive_count++;
+    }
+    if(alive_count<=1) continue;
     for(int s=0;s<nrots[ip];s++){
-      if(eTableSelf[ip][s]>999.) continue;
+      if(rotAlive[ip][s]==0) continue;
+      if(alive_count<=1) break;
       for(int r=0;r<nrots[ip];r++){
         if(r==s) continue;
-        else if(eTableSelf[ip][r]>999.) continue;
+        else if(rotAlive[ip][r]==0) continue;
         float ex=eTableSelf[ip][s]-eTableSelf[ip][r];
-        for(int j=0;j<pos.size();j++){
+        for(int j=0;j<(int)pos.size();j++){
           if(j==i) continue;
           int jp=pos[j];
           if(eTablePair[ip][jp]==NULL) continue;
-          float ey=1e8;
+          bool any_t=false;
+          float ey=std::numeric_limits<float>::infinity();
           for(int t=0;t<nrots[jp];t++){
-            if(eTableSelf[jp][t]>999.) continue;
+            if(rotAlive[jp][t]==0) continue;
             float em=eTablePair[ip][jp][s][t]-eTablePair[ip][jp][r][t];
-            if(em<ey) ey=em;
+            if(!any_t || em<ey){
+              ey=em;
+              any_t=true;
+            }
           }
-          ex+=ey;
+          if(any_t) ex+=ey;
         }
-        if(ex>DEE_THRESHOLD){
-          eTableSelf[ip][s]=1000.;
+        if(std::isfinite(ex) && ex>DEE_THRESHOLD){
+          rotAlive[ip][s]=0;
+          alive_count--;
           elimination++;
           break;
         }
@@ -524,64 +500,83 @@ int Solution::DEEGoldstein(IV1& pos)
 int Solution::DEEsplit(IV1& pos)
 {
   int elimination=0;
-  for(int i=0;i<pos.size();i++){
+  for(int i=0;i<(int)pos.size();i++){
     int ip=pos[i];
+    int alive_count=0;
+    for(int r=0;r<nrots[ip];r++){
+      if(rotAlive[ip][r]!=0) alive_count++;
+    }
+    if(alive_count<=1) continue;
     for(int s=0;s<nrots[ip];s++){
-      if(eTableSelf[ip][s]>999.) continue;
+      if(rotAlive[ip][s]==0) continue;
+      if(alive_count<=1) break;
       FV1 storeYj(pos.size(),0.);
       FV2 storeYjr(nrots[ip],storeYj);
       for(int r=0;r<nrots[ip];r++){
         if(r==s) continue;
-        else if(eTableSelf[ip][r]>999.) continue;
-        for(int j=0;j<pos.size();j++){
+        else if(rotAlive[ip][r]==0) continue;
+        for(int j=0;j<(int)pos.size();j++){
           if(j==i) continue;
           int jp=pos[j];
           if(eTablePair[ip][jp]==NULL) continue;
-          float ey=1e8;
+          bool any_t=false;
+          float ey=std::numeric_limits<float>::infinity();
           for(int t=0;t<nrots[jp];t++){
-            if(eTableSelf[jp][t]>999.) continue;
+            if(rotAlive[jp][t]==0) continue;
             float em=eTablePair[ip][jp][s][t]-eTablePair[ip][jp][r][t];
-            if(em<ey) ey=em;
+            if(!any_t || em<ey){
+              ey=em;
+              any_t=true;
+            }
           }
-          storeYjr[r][j]=ey;
+          storeYjr[r][j]=any_t ? ey : 0.0f;
         }
       }
 
       IV1 elim;
-      for(int k=0;k<pos.size();k++){
+      for(int k=0;k<(int)pos.size();k++){
         if(k==i) continue;
         int kp=pos[k];
         if(eTablePair[ip][kp]==NULL) continue;
+        int alive_kp=0;
+        for(int v=0;v<nrots[kp];v++){
+          if(rotAlive[kp][v]!=0) alive_kp++;
+        }
+        if(alive_kp==0) continue;
         for(int v=0;v<nrots[kp];v++){
           elim.push_back(0);
         }
         for(int r=0;r<nrots[ip];r++){
           if(r==s) continue;
-          else if(eTableSelf[ip][r]>999.) continue;
+          else if(rotAlive[ip][r]==0) continue;
 
           float ex=eTableSelf[ip][s]-eTableSelf[ip][r];
-          for(int j=0;j<pos.size();j++){
+          for(int j=0;j<(int)pos.size();j++){
             if(j==i || j==k) continue;
             int jp=pos[j];
             if(eTablePair[ip][jp]==NULL) continue;
             ex+=storeYjr[r][j];
           }
           for(int v=0;v<nrots[kp];v++){
-            if(eTableSelf[kp][v]>999.) continue;
-            if(ex+eTablePair[ip][kp][s][v]-eTablePair[ip][kp][r][v]>DEE_THRESHOLD){
-              elim[v]=1;
+            if(rotAlive[kp][v]==0) continue;
+            float lhs=ex+eTablePair[ip][kp][s][v]-eTablePair[ip][kp][r][v];
+            if(std::isfinite(lhs) && lhs>DEE_THRESHOLD){
+              if(v<(int)elim.size()){
+                elim[v]=1;
+              }
             }
           }
         }
         bool allelim=true;
         for(int v=0;v<nrots[kp];v++){
-          if(elim[v]==0){
+          if(v<(int)elim.size() && elim[v]==0){
             allelim=false;
             break;
           }
         }
         if(allelim==true){
-          eTableSelf[ip][s]=1000.;
+          rotAlive[ip][s]=0;
+          alive_count--;
           elimination++;
           goto FLAG_SPLIT;
         }
@@ -594,7 +589,10 @@ FLAG_SPLIT:;
 
 void Solution::Pick(int site,int rot)
 {
-  for(int i=5;i<stru[site].atTypes.size();i++){
+  if(site<0 || site>=nres || rot<0 || rot>=(int)sc[site].size()){
+    return;
+  }
+  for(int i=5;i<(int)stru[site].atTypes.size();i++){
     stru[site].xyz.push_back(sc[site][rot][i-5]);
   }
 }
@@ -610,9 +608,9 @@ void Solution::ConstructAdjMatrix(int nunfix,IV2 &adjMatrix)
       int jpos=unfixres[j];
       if(eTablePair[ipos][jpos]==NULL)continue;
       for(int k=0;k<nrots[ipos];k++){
-        if(eTableSelf[ipos][k]>999.)continue;
+        if(rotAlive[ipos][k]==0)continue;
         for(int l=0;l<nrots[jpos];l++){
-          if(eTableSelf[jpos][l]>999.)continue;
+          if(rotAlive[jpos][l]==0)continue;
           if(eTablePair[ipos][jpos][k][l]>EPAIR_CUT || eTablePair[ipos][jpos][k][l]<-1.*EPAIR_CUT){
             adjMatrix[i][j]=1;
             adjMatrix[j][i]=1;
@@ -639,16 +637,31 @@ FLAG1: continue;
       }
     }
     if(allzeros==true){
-      float emin=1e8;
-      int rot;
-      for(int r=0;r<nrots[unfixres[i]];r++){
-        if(eTableSelf[unfixres[i]][r]<emin){
-          emin=eTableSelf[unfixres[i]][r];
+      int site=unfixres[i];
+      float emin=std::numeric_limits<float>::infinity();
+      int rot=0;
+      bool found=false;
+      for(int r=0;r<nrots[site];r++){
+        if(rotAlive[site][r]==0) continue;
+        float e=eTableSelf[site][r];
+        if(!found || (std::isfinite(e) && e<emin)){
+          emin=e;
           rot=r;
+          found=true;
         }
       }
-      nrots[unfixres[i]]=1;
-      bestrot[unfixres[i]]=rot;
+      if(!found && nrots[site]>0){
+        for(int r=0;r<nrots[site];r++){
+          float e=eTableSelf[site][r];
+          if(!found || (std::isfinite(e) && e<emin)){
+            emin=e;
+            rot=r;
+            found=true;
+          }
+        }
+      }
+      nrots[site]=1;
+      bestrot[site]=rot;
       n_res_noedge++;
     }
   }
@@ -673,12 +686,15 @@ void Solution::ConstructSubgraphs(int nunfix,IV1 &visited,IV2 &adjMatrix,IV2 &fl
       if(newsg.size()==1){
         int site=unfixres[i];
         int rot=0;
-        float eMin=1000.;
+        bool found=false;
+        float eMin=std::numeric_limits<float>::infinity();
         for(int j=0;j<nrots[site];j++){
-          if(eTableSelf[site][j]>999.)continue;
-          if(eTableSelf[site][j]<eMin){
-            eMin=eTableSelf[site][j];
+          if(rotAlive[site][j]==0)continue;
+          float e=eTableSelf[site][j];
+          if(!found || (std::isfinite(e) && e<eMin)){
+            eMin=e;
             rot=j;
+            found=true;
           }
         }
         bestrot[site]=rot;
@@ -763,7 +779,7 @@ void Solution::CalcLeftBagRotamerCombinationEnergy(Bag &rootbag,int depth,float 
       float Enew=eTableSelf[site][roti];
       for(int k=0;k<depth;k++){
         if(eTablePair[rootbag.lsites[k]][site]==NULL) continue;
-        Enew+=eTablePair[rootbag.lsites[k]][site][Rlcom[Rlcom.size()-1][k]][roti];
+        Enew+=eTablePair[rootbag.lsites[k]][site][Rtmp[k]][roti];
       }
       Etmp+=Enew;
       Rtmp.push_back(roti);
@@ -789,7 +805,7 @@ void Solution::CalcRightBagRotamerCombinationEnergy(Bag &leafbag,int depth,float
       float Enew=eTableSelf[site][roti];
       for(int k=0;k<depth;k++){
         if(eTablePair[leafbag.rsites[k]][site]==NULL) continue;
-        Enew+=eTablePair[leafbag.rsites[k]][site][Rrcom[Rrcom.size()-1][k]][roti];
+        Enew+=eTablePair[leafbag.rsites[k]][site][Rtmp[k]][roti];
       }
       Etmp+=Enew;
       Rtmp.push_back(roti);
@@ -819,39 +835,45 @@ void Solution::BagDeploySites(Bag &leafbag)
     }
 
     IV1 rots;
-    for(int idx2=0;idx2<leafbag.lsites.size();idx2++){
+    for(int idx2=0;idx2<(int)leafbag.lsites.size();idx2++){
       int site=leafbag.lsites[idx2];
       for(int j=0;j<nrots[site];j++){
-        if(eTableSelf[site][j]>999.) continue;
+        if(rotAlive[site][j]==0) continue;
         rots.push_back(j);
+      }
+      if(rots.empty() && nrots[site]>0){
+        rots.push_back(0);
       }
       leafbag.lrots.push_back(rots);
       rots.clear();
     }
-    for(int idx2=0;idx2<leafbag.rsites.size();idx2++){
+    for(int idx2=0;idx2<(int)leafbag.rsites.size();idx2++){
       int site=leafbag.rsites[idx2];
       for(int j=0;j<nrots[site];j++){
-        if(eTableSelf[site][j]>999.) continue;
+        if(rotAlive[site][j]==0) continue;
         rots.push_back(j);
+      }
+      if(rots.empty() && nrots[site]>0){
+        rots.push_back(0);
       }
       leafbag.rrots.push_back(rots);
       rots.clear();
     }
 
-    int lcount=1;
-    int counter=0;
+    size_t lcount=1;
+    size_t counter=0;
     while(counter<leafbag.lrots.size()){
       lcount *=leafbag.lrots[counter].size();
       counter++;
     }
 
-    int rcount=1;
+    size_t rcount=1;
     counter=0;
     while(counter<leafbag.rrots.size()){
       rcount *= leafbag.rrots[counter].size();
       counter++;
     }
-    for(int i=0;i<lcount;i++){
+    for(size_t i=0;i<lcount;i++){
       IV1 Rtmp(rcount,-1);
       FV1 Etmp(rcount,0.);
       leafbag.Etcom.push_back(Etmp);
@@ -870,36 +892,44 @@ void Solution::LeafBagCalcEnergy(Bag &leafbag,IV2 &Rlcom)
   IV1 Rrtmp, Rltmp;
   CalcRightBagRotamerCombinationEnergy(leafbag,0,Ertmp,Rrtmp,Ercom,Rrcom);
   GetLeftBagRotamerCombination(leafbag,0,Rltmp,Rlcom);
-  for(int idx2=0;idx2<Rlcom.size();idx2++){
-    float emin=1e8;
+  for(int idx2=0;idx2<(int)Rlcom.size();idx2++){
+    bool found=false;
+    float emin=std::numeric_limits<float>::infinity();
     IV1 Rrmin;
-    for(int idx3=0;idx3<Rrcom.size();idx3++){
+    for(int idx3=0;idx3<(int)Rrcom.size();idx3++){
       float eval=0.;
-      for(int idx4=0;idx4<Rlcom[idx2].size();idx4++){
-        for(int idx5=0;idx5<Rrcom[idx3].size();idx5++){
+      for(int idx4=0;idx4<(int)Rlcom[idx2].size();idx4++){
+        for(int idx5=0;idx5<(int)Rrcom[idx3].size();idx5++){
           if(eTablePair[leafbag.lsites[idx4]][leafbag.rsites[idx5]] != NULL){
             eval+=eTablePair[leafbag.lsites[idx4]][leafbag.rsites[idx5]][Rlcom[idx2][idx4]][Rrcom[idx3][idx5]];
           }
         }
       }
       eval+=Ercom[idx3];
-      if(leafbag.Etcom.size() != 0){
+      if(idx2<(int)leafbag.Etcom.size() && idx3<(int)leafbag.Etcom[idx2].size()){
         //add the pre-stored energy
         eval+=leafbag.Etcom[idx2][idx3];
       }
-      if(eval<emin){
+      if(std::isfinite(eval) && (!found || eval<emin)){
         Rrmin=Rrcom[idx3];
         emin=eval;
+        found=true;
       }
     }
-    leafbag.Etcom[idx2][0]=emin;
+    if(!found && !Rrcom.empty()){
+      Rrmin=Rrcom[0];
+      emin=0.0f;
+    }
+    if(idx2<(int)leafbag.Etcom.size() && !leafbag.Etcom[idx2].empty()){
+      leafbag.Etcom[idx2][0]=emin;
+    }
 
     //record the best rotamer combinations
     IV1 Rttmp;
-    for(int idx4=0;idx4<Rlcom[idx2].size();idx4++){
+    for(int idx4=0;idx4<(int)Rlcom[idx2].size();idx4++){
       Rttmp.push_back(Rlcom[idx2][idx4]);
     }
-    for(int idx5=0;idx5<Rrmin.size();idx5++){
+    for(int idx5=0;idx5<(int)Rrmin.size();idx5++){
       Rttmp.push_back(Rrmin[idx5]);
     }
     leafbag.Rtcom[idx2]=Rttmp;
@@ -922,24 +952,77 @@ void Solution::CombineChildIntoParentBag(Bag &leafbag,Bag &parbag,IV2 &Rclcom)
   CalcRightBagRotamerCombinationEnergy(parbag,0,Ertmp,Rrtmp,Ercom,Rrcom);
   GetLeftBagRotamerCombination(parbag,0,Rltmp,Rlcom);
   SubsetCheck(leafbag.lsites,parbag.tsites,leafbag.indices);
-  for(int idx2=0;idx2<Rlcom.size();idx2++){
-    for(int idx3=0;idx3<Rrcom.size();idx3++){
-      IV1 ppartrot,ppartsite;
-      for(int j=0;j<leafbag.indices.size();j++){
-        if(leafbag.indices[j]>=parbag.lsites.size()){
-          ppartrot.push_back(Rrcom[idx3][leafbag.indices[j]-parbag.lsites.size()]);
-          ppartsite.push_back(parbag.rsites[leafbag.indices[j]-parbag.lsites.size()]);
-        }
-        else{
-          ppartrot.push_back(Rlcom[idx2][leafbag.indices[j]]);
-          ppartsite.push_back(parbag.lsites[leafbag.indices[j]]);
+  const int L=(int)leafbag.lsites.size();
+  for(int d=0;d<L;d++){
+    if(d>=(int)leafbag.indices.size() || leafbag.indices[d]<0){
+      return;
+    }
+  }
+  if(L==0){
+    if(!leafbag.Etcom.empty() && !leafbag.Etcom[0].empty()){
+      const float child_e=leafbag.Etcom[0][0];
+      for(int idx2=0;idx2<(int)Rlcom.size() && idx2<(int)parbag.Etcom.size();idx2++){
+        for(int idx3=0;idx3<(int)Rrcom.size() && idx3<(int)parbag.Etcom[idx2].size();idx3++){
+          parbag.Etcom[idx2][idx3]+=child_e;
         }
       }
+    }
+    return;
+  }
+  if(leafbag.lrots.size()!=(size_t)L || Rclcom.empty()){
+    return;
+  }
 
-      for(int j=0;j<Rclcom.size();j++){
-        if(ppartsite==leafbag.lsites && ppartrot==Rclcom[j]){
-          parbag.Etcom[idx2][idx3]+=leafbag.Etcom[j][0];
+  vector<size_t> strides(L, 1);
+  for(int d=L-2;d>=0;d--){
+    strides[d]=strides[d+1]*leafbag.lrots[d+1].size();
+  }
+  vector<IV1> rot_to_pos(L);
+  for(int d=0;d<L;d++){
+    int site=leafbag.lsites[d];
+    if(site<0 || site>=nres){
+      return;
+    }
+    rot_to_pos[d].assign(nrots[site], -1);
+    for(int p=0;p<(int)leafbag.lrots[d].size();p++){
+      int rot=leafbag.lrots[d][p];
+      if(rot>=0 && rot<(int)rot_to_pos[d].size()){
+        rot_to_pos[d][rot]=p;
+      }
+    }
+  }
+
+  const int par_l=(int)parbag.lsites.size();
+  const int par_r=(int)parbag.rsites.size();
+  for(int idx2=0;idx2<(int)Rlcom.size() && idx2<(int)parbag.Etcom.size();idx2++){
+    for(int idx3=0;idx3<(int)Rrcom.size() && idx3<(int)parbag.Etcom[idx2].size();idx3++){
+      size_t child_j=0;
+      bool valid=true;
+      for(int d=0;d<L;d++){
+        const int idx=leafbag.indices[d];
+        int rot=-1;
+        if(idx>=par_l){
+          const int ridx=idx-par_l;
+          if(ridx<par_r && ridx<(int)Rrcom[idx3].size()){
+            rot=Rrcom[idx3][ridx];
+          }
         }
+        else if(idx<(int)Rlcom[idx2].size()){
+          rot=Rlcom[idx2][idx];
+        }
+        if(rot<0 || rot>=(int)rot_to_pos[d].size()){
+          valid=false;
+          break;
+        }
+        const int pos=rot_to_pos[d][rot];
+        if(pos<0){
+          valid=false;
+          break;
+        }
+        child_j+=static_cast<size_t>(pos)*strides[d];
+      }
+      if(valid && child_j<Rclcom.size() && child_j<leafbag.Etcom.size() && !leafbag.Etcom[child_j].empty()){
+        parbag.Etcom[idx2][idx3]+=leafbag.Etcom[child_j][0];
       }
     }
   }
@@ -948,9 +1031,9 @@ void Solution::CombineChildIntoParentBag(Bag &leafbag,Bag &parbag,IV2 &Rclcom)
 void Solution::SubsetCheck(IV1 &leaflsites,IV1 &partsites, IV1 &indices)
 {
   indices.clear();
-  for(int i=0;i<leaflsites.size();i++){
+  for(int i=0;i<(int)leaflsites.size();i++){
     indices.push_back(-1);
-    for(int j=0;j<partsites.size();j++){
+    for(int j=0;j<(int)partsites.size();j++){
       if(leaflsites[i]==partsites[j]){
         indices[i]=j;
       }
@@ -969,38 +1052,49 @@ void Solution::RootBagFindGMEC(Bag &rootbag)
   CalcRightBagRotamerCombinationEnergy(rootbag,0,Ertmp,Rrtmp,Ercom,Rrcom);
   CalcLeftBagRotamerCombinationEnergy(rootbag,0,Eltmp,Rltmp,Elcom,Rlcom);
 
-  rootbag.EGMEC=1e8;
-  for(int idx2=0;idx2<Rlcom.size();idx2++){
-    for(int idx3=0;idx3<Rrcom.size();idx3++){
+  bool found=false;
+  rootbag.EGMEC=std::numeric_limits<float>::infinity();
+  for(int idx2=0;idx2<(int)Rlcom.size();idx2++){
+    for(int idx3=0;idx3<(int)Rrcom.size();idx3++){
 
       float energy=Elcom[idx2];
-      for(int idx4=0;idx4<Rlcom[idx2].size();idx4++){
-        for(int idx5=0;idx5<Rrcom[idx3].size();idx5++){
+      for(int idx4=0;idx4<(int)Rlcom[idx2].size();idx4++){
+        for(int idx5=0;idx5<(int)Rrcom[idx3].size();idx5++){
           if(eTablePair[rootbag.lsites[idx4]][rootbag.rsites[idx5]] != NULL){
             energy+=eTablePair[rootbag.lsites[idx4]][rootbag.rsites[idx5]][Rlcom[idx2][idx4]][Rrcom[idx3][idx5]];
           }
         }
       }
       energy+=Ercom[idx3];
-      if(rootbag.Etcom.size() != 0){
+      if(idx2<(int)rootbag.Etcom.size() && idx3<(int)rootbag.Etcom[idx2].size()){
         energy+=rootbag.Etcom[idx2][idx3];
       }
 
-      if(energy<rootbag.EGMEC){
+      if(std::isfinite(energy) && (!found || energy<rootbag.EGMEC)){
         rootbag.EGMEC=energy;
         rootbag.RLGMEC.assign(Rlcom[idx2].begin(),Rlcom[idx2].end());
         rootbag.RRGMEC.assign(Rrcom[idx3].begin(),Rrcom[idx3].end());
+        found=true;
       }
 
     }
   }
+  if(!found){
+    if(!Rlcom.empty()){
+      rootbag.RLGMEC=Rlcom[0];
+    }
+    if(!Rrcom.empty()){
+      rootbag.RRGMEC=Rrcom[0];
+    }
+    rootbag.EGMEC=0.0f;
+  }
 
   //set optimal rotamer index
-  for(int i=0;i<rootbag.lsites.size();i++){
+  for(int i=0;i<(int)rootbag.lsites.size() && i<(int)rootbag.RLGMEC.size();i++){
     nrots[rootbag.lsites[i]]=1;
     bestrot[rootbag.lsites[i]]=rootbag.RLGMEC[i];
   }
-  for(int i=0;i<rootbag.rsites.size();i++){
+  for(int i=0;i<(int)rootbag.rsites.size() && i<(int)rootbag.RRGMEC.size();i++){
     nrots[rootbag.rsites[i]]=1;
     bestrot[rootbag.rsites[i]]=rootbag.RRGMEC[i];
   }
@@ -1046,30 +1140,64 @@ void Solution::TreeDecompositionTopToBottomAssignRotamer(Bag &parbag,Bag &childb
 {
   bool find=false;
   IV1 ppartrot,ppartsite;
-  for(int j=0;j<childbag.indices.size();j++){
-    if(childbag.indices[j]>=parbag.lsites.size()){
-      ppartrot.push_back(parbag.RRGMEC[childbag.indices[j]-parbag.lsites.size()]);
-      ppartsite.push_back(parbag.rsites[childbag.indices[j]-parbag.lsites.size()]);
+  for(int j=0;j<(int)childbag.indices.size();j++){
+    const int idx=childbag.indices[j];
+    if(idx<0) continue;
+    if(idx>=(int)parbag.lsites.size()){
+      const int ridx=idx-(int)parbag.lsites.size();
+      if(ridx<(int)parbag.rsites.size() && ridx<(int)parbag.RRGMEC.size()){
+        ppartrot.push_back(parbag.RRGMEC[ridx]);
+        ppartsite.push_back(parbag.rsites[ridx]);
+      }
     }
-    else{
-      ppartrot.push_back(parbag.RLGMEC[childbag.indices[j]]);
-      ppartsite.push_back(parbag.lsites[childbag.indices[j]]);
+    else if(idx<(int)parbag.RLGMEC.size()){
+      ppartrot.push_back(parbag.RLGMEC[idx]);
+      ppartsite.push_back(parbag.lsites[idx]);
     }
   }
 
-  for(int j=0;j<childbag.Rtcom.size();j++){
+  for(int j=0;j<(int)childbag.Rtcom.size();j++){
+    if(childbag.Rtcom[j].size()<childbag.lsites.size()) continue;
     IV1 Rcltmp,Rcrtmp;
     Rcltmp.assign(childbag.Rtcom[j].begin(),childbag.Rtcom[j].begin()+childbag.lsites.size());
     Rcrtmp.assign(childbag.Rtcom[j].begin()+childbag.lsites.size(),childbag.Rtcom[j].end());
     if(ppartsite==childbag.lsites && ppartrot==Rcltmp){
       childbag.RLGMEC=Rcltmp;
       childbag.RRGMEC=Rcrtmp;
-      for(int p=0;p<childbag.rsites.size();p++){
+      for(int p=0;p<(int)childbag.rsites.size() && p<(int)childbag.RRGMEC.size();p++){
         nrots[childbag.rsites[p]]=1;
         bestrot[childbag.rsites[p]]=childbag.RRGMEC[p];
       }
       find=true;
       break;
+    }
+  }
+
+  if(!find){
+    childbag.RLGMEC.clear();
+    for(int p=0;p<(int)childbag.lsites.size();p++){
+      int site=childbag.lsites[p];
+      int chosen=(bestrot[site]>=0 && bestrot[site]<(int)sc[site].size()) ? bestrot[site] : 0;
+      childbag.RLGMEC.push_back(chosen);
+    }
+    childbag.RRGMEC.clear();
+    for(int p=0;p<(int)childbag.rsites.size();p++){
+      int site=childbag.rsites[p];
+      int chosen=0;
+      bool has_e=false;
+      float emin=std::numeric_limits<float>::infinity();
+      for(int r=0;r<(int)sc[site].size();r++){
+        if(site<(int)rotAlive.size() && r<(int)rotAlive[site].size() && rotAlive[site][r]==0) continue;
+        float e=(site<(int)eTableSelf.size() && r<(int)eTableSelf[site].size()) ? eTableSelf[site][r] : 0.0f;
+        if(std::isfinite(e) && (!has_e || e<emin)){
+          emin=e;
+          chosen=r;
+          has_e=true;
+        }
+      }
+      childbag.RRGMEC.push_back(chosen);
+      nrots[site]=1;
+      bestrot[site]=chosen;
     }
   }
 
@@ -1089,79 +1217,86 @@ void Solution::TreeDecompositionRelease()
 void Solution::GraphEdgeDecomposition(IV2 &adjMatrix,float threshold)
 {
   int nedgeremoved=0;
-  for(int i=0;i<adjMatrix.size()-1;i++){
+  for(int i=0;i+1<(int)adjMatrix.size();i++){
     int k=unfixres[i];
-    for(int j=i+1;j<adjMatrix.size();j++){
+    for(int j=i+1;j<(int)adjMatrix.size();j++){
       int l=unfixres[j];
       if(adjMatrix[i][j]==1 && eTablePair[k][l]!=NULL){
         int counterm=0, countern=0;
         for(int m=0;m<nrots[k];m++){
-          if(eTableSelf[k][m]>999.0) continue;
+          if(rotAlive[k][m]==0) continue;
           counterm++;
         }
         for(int n=0;n<nrots[l];n++){
-          if(eTableSelf[l][n]>999.0) continue;
+          if(rotAlive[l][n]==0) continue;
           countern++;
         }
+        if(counterm==0 || countern==0) continue;
 
         float abar=0.;
         for(int m=0;m<nrots[k];m++){
-          if(eTableSelf[k][m]>999.0) continue;
+          if(rotAlive[k][m]==0) continue;
           for(int n=0;n<nrots[l];n++){
-            if(eTableSelf[l][n]>999.0) continue;
+            if(rotAlive[l][n]==0) continue;
             abar+=eTablePair[k][l][m][n];
           }
         }
         abar/=(2.*counterm*countern);
+        bool finite_ok=std::isfinite(abar);
 
         FV1 ak,bl;
-        ak.assign(nrots[k],1000.);
-        bl.assign(nrots[l],1000.);
+        ak.assign(nrots[k],0.0f);
+        bl.assign(nrots[l],0.0f);
         for(int m=0;m<nrots[k];m++){
           float temp=0.;
-          if(eTableSelf[k][m]>999.0) continue;
+          if(rotAlive[k][m]==0) continue;
           for(int n=0;n<nrots[l];n++){
-            if(eTableSelf[l][n]>999.0) continue;
+            if(rotAlive[l][n]==0) continue;
             temp+=eTablePair[k][l][m][n];
           }
           temp/=countern;
           ak[m]=temp-abar;
+          if(!std::isfinite(ak[m])) finite_ok=false;
         }
 
         for(int n=0;n<nrots[l];n++){
           float temp=0.;
-          if(eTableSelf[l][n]>999.0) continue;
+          if(rotAlive[l][n]==0) continue;
           for(int m=0;m<nrots[k];m++){
-            if(eTableSelf[k][m]>999.0) continue;
+            if(rotAlive[k][m]==0) continue;
             temp+=eTablePair[k][l][m][n];
           }
           temp/=counterm;
           bl[n]=temp-abar;
+          if(!std::isfinite(bl[n])) finite_ok=false;
         }
 
         //estimate max deviation
-        float maxdev=-1e8;
+        float maxdev=0.0f;
         for(int m=0;m<nrots[k];m++){
-          if(eTableSelf[k][m]>999.0) continue;
+          if(rotAlive[k][m]==0) continue;
           for(int n=0;n<nrots[l];n++){
-            if(eTableSelf[l][n]>999.0) continue;
-            float dev=abs(eTablePair[k][l][m][n]-ak[m]-bl[n]);
+            if(rotAlive[l][n]==0) continue;
+            float dev=fabs(eTablePair[k][l][m][n]-ak[m]-bl[n]);
+            if(!std::isfinite(dev)) finite_ok=false;
             if(dev>maxdev){
               maxdev=dev;
             }
           }
         }
 
-        if(maxdev<=threshold){
+        if(finite_ok && maxdev<=threshold){
           adjMatrix[i][j]=adjMatrix[j][i]=0;
           for(int m=0;m<nrots[k];m++){
-            if(eTableSelf[k][m]>999.) continue;
+            if(rotAlive[k][m]==0) continue;
             eTableSelf[k][m]+=ak[m];
           }
           for(int n=0;n<nrots[l];n++){
-            if(eTableSelf[l][n]>999.) continue;
+            if(rotAlive[l][n]==0) continue;
             eTableSelf[l][n]+=bl[n];
           }
+          PruneHighEnergyRotamers(k);
+          PruneHighEnergyRotamers(l);
           //cout<<"edge between site "<<k<<" and "<<l<<" is decomposed with threshold "<<threshold<<endl;
           nedgeremoved++;
         }
@@ -1171,23 +1306,26 @@ void Solution::GraphEdgeDecomposition(IV2 &adjMatrix,float threshold)
   cout<<"edge decomposition with threshold "<<threshold<<"... #edges removed: "<<nedgeremoved<<endl;
 
   int resremoved=0;
-  for(int i=0;i<adjMatrix.size();i++){
+  for(int i=0;i<(int)adjMatrix.size();i++){
     int k=unfixres[i];
     int nonzero=0;
-    for(int j=0;j<adjMatrix.size();j++){
+    for(int j=0;j<(int)adjMatrix.size();j++){
       if(adjMatrix[i][j]!=0){
         nonzero++;
         break;
       }
     }
     if(nonzero==0){
-      int best;
-      float emin=1e8;
+      int best=0;
+      bool found=false;
+      float emin=std::numeric_limits<float>::infinity();
       for(int j=0;j<nrots[k];j++){
-        if(eTableSelf[k][j]>999.0) continue;
-        if(eTableSelf[k][j]<emin){
-          emin=eTableSelf[k][j];
+        if(rotAlive[k][j]==0) continue;
+        float e=eTableSelf[k][j];
+        if(!found || (std::isfinite(e) && e<emin)){
+          emin=e;
           best=j;
+          found=true;
         }
       }
       bestrot[k]=best;
@@ -1202,6 +1340,11 @@ void Solution::GraphEdgeDecomposition(IV2 &adjMatrix,float threshold)
 
 void Solution::Search()
 {
+  rotAlive.resize(nres);
+  for(int i=0;i<nres;i++){
+    rotAlive[i].assign(nrots[i],1);
+    PruneHighEnergyRotamers(i);
+  }
   IV1 pos;
   for(int i=0;i<nres;i++){
     if(nrots[i]>1) pos.push_back(i);
@@ -1209,8 +1352,12 @@ void Solution::Search()
   if(!pos.empty() && DEESearch(pos)==true){
     bool hardmode=false;
     float threshold=0.5;
+    int hard_iters=0;
 LOOP:
     int nunfix=unfixres.size();
+    if(nunfix==0){
+      goto DONE_SEARCH;
+    }
     IV1 visited(nunfix,0);
     IV2 adjMatrix(nunfix,visited);
     IV2 flagMatrix(nunfix,visited);
@@ -1224,12 +1371,38 @@ LOOP:
     ConstructSubgraphs(nunfix,visited,adjMatrix,flagMatrix);
     ShowGraphs();
 
-    for(int i1=0; i1<graphs.size(); i1++){
+    for(int i1=0; i1<(int)graphs.size(); i1++){
       Graph &graph=graphs[i1];
       tree.Subgraph2TreeDecomposition(i1,graph);
       int treewidth=tree.CheckTreewidth();
       cout<<"#treewidth = "<<treewidth<<endl;
+      bool table_too_large=false;
       if(treewidth<=TREEWIDTH_CUT){
+        for(size_t b=0;b<tree.connBags.size();++b){
+          size_t lcount=1, rcount=1;
+          for(int s : tree.connBags[b].left){
+            size_t cnt=0;
+            for(int r=0;r<nrots[s];++r){
+              if(rotAlive[s][r]!=0) ++cnt;
+            }
+            size_t factor=(cnt>0 ? cnt : 1);
+            if(factor > 500000ULL / lcount){ table_too_large=true; break; }
+            lcount *= factor;
+          }
+          if(table_too_large) break;
+          for(int s : tree.connBags[b].right){
+            size_t cnt=0;
+            for(int r=0;r<nrots[s];++r){
+              if(rotAlive[s][r]!=0) ++cnt;
+            }
+            size_t factor=(cnt>0 ? cnt : 1);
+            if(factor > 500000ULL / (lcount * rcount)){ table_too_large=true; break; }
+            rcount *= factor;
+          }
+          if(table_too_large) break;
+        }
+      }
+      if(treewidth<=TREEWIDTH_CUT && !table_too_large){
         TreeDecompositionBottomToTopCalcEnergy();
         RootBagFindGMEC(tree.connBags[0]);
         for(set<int>::iterator it=tree.connBags[0].childBagIdx.begin();it!=tree.connBags[0].childBagIdx.end();it++){
@@ -1254,14 +1427,32 @@ LOOP:
       graph.clear();
     }
     graphs.clear();
-    if(hardmode) goto LOOP;
+    if(hardmode && hard_iters<40){
+      hard_iters++;
+      goto LOOP;
+    }
   }
 
+DONE_SEARCH:
   //cout<<"optimal rotamer index:"<<endl;
   for(int i=0;i<nres;i++){
-    if(nrots[i]==1){
-      Pick(i,bestrot[i]);
-      //cout<<i<<"\t"<<optRotIdx[i]<<endl;
+    if(!sc[i].empty() && stru[i].xyz.size()<stru[i].atNames.size()){
+      int chosen=bestrot[i];
+      if(chosen<0 || chosen>=(int)sc[i].size()){
+        chosen=0;
+        bool has_e=false;
+        float emin=std::numeric_limits<float>::infinity();
+        for(int r=0;r<(int)sc[i].size();r++){
+          float e=(i<(int)eTableSelf.size() && r<(int)eTableSelf[i].size()) ? eTableSelf[i][r] : 0.0f;
+          if(std::isfinite(e) && (!has_e || e<emin)){
+            emin=e;
+            chosen=r;
+            has_e=true;
+          }
+        }
+        bestrot[i]=chosen;
+      }
+      Pick(i,chosen);
     }
   }
 
