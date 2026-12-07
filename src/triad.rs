@@ -24,7 +24,7 @@ use crate::abcdef::r_min_safe_for_sym;
 use crate::bundle::{build_bundle, bundle_target_sequences};
 use crate::checkpoint::{CheckpointStore, ShardSpec};
 use crate::design::{PairSurrogateModel, residue_formal_charge};
-use crate::diversity::{DiversityConfig, select_diverse_top_n};
+use crate::diversity::{DiversityConfig, select_diverse_top_n, sequence_identity};
 use crate::energy::{
     EnergyOptions, ForceField, ScoredStructure, compute_buried_sasa, evaluate_bundle,
 };
@@ -222,8 +222,42 @@ pub fn is_trimer_tetramer_target(state: &OligomerState) -> bool {
     is_target_sym(state.symmetry)
 }
 
+/// Default trimer/tetramer target state set (`C3`, `D2`, `C4`).
+pub fn default_trimer_tetramer_targets() -> Vec<OligomerState> {
+    ["C3", "D2", "C4"]
+        .into_iter()
+        .map(|s| OligomerState::parse(s).expect("valid built-in target state"))
+        .collect()
+}
+
+/// Default dimer/trimer/tetramer target state set (`C2`, `D1`, `C3`, `D2`, `C4`).
+pub fn default_dimer_trimer_tetramer_targets() -> Vec<OligomerState> {
+    ["C2", "D1", "C3", "D2", "C4"]
+        .into_iter()
+        .map(|s| OligomerState::parse(s).expect("valid built-in target state"))
+        .collect()
+}
+
+/// Returns `true` when `state` is a dimer/trimer/tetramer target (`C2`, `D1`, `C3`, `D2`, or `C4`).
+pub fn is_dimer_trimer_tetramer_target(state: &OligomerState) -> bool {
+    matches!(
+        state.symmetry,
+        Symmetry::Cn(2) | Symmetry::Dn(1) | Symmetry::Cn(3) | Symmetry::Dn(2) | Symmetry::Cn(4)
+    )
+}
+
+/// Returns the hard-excluded residues for synthesis-friendly SPPS campaigns (`R`, `H`, `T`).
+pub fn synthesis_friendly_exclusions() -> Vec<CanonicalResidue> {
+    vec![
+        CanonicalResidue::Arg,
+        CanonicalResidue::His,
+        CanonicalResidue::Thr,
+    ]
+}
+
 /// Configuration for the repetitive 3-residue triad trimer/tetramer design workflow.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TriadWorkflowConfig {
     /// Repeat schedule (`Repeat6x4` = 24 res or `Repeat6766` = 25 res).
     pub schedule: RepeatSchedule,
@@ -233,6 +267,10 @@ pub struct TriadWorkflowConfig {
     pub center_classes: Vec<TriadCenterClass>,
     pub flank_modes: Vec<TriadFlankMode>,
     pub exclude_arg: bool,
+    /// Additional residues hard-excluded from all generated triad, flank, exterior, and spacer pools.
+    pub excluded_residues: Vec<CanonicalResidue>,
+    /// Target oligomer states favored over non-target competitors in `config.states`.
+    pub target_states: Vec<OligomerState>,
     /// Stage-1 SA preference bonus per `A/S/T` outer residue (`0.0` for `V`).
     pub small_outer_bonus: f64,
     pub monomer_specificity_weight: f64,
@@ -266,6 +304,8 @@ impl Default for TriadWorkflowConfig {
             center_classes: vec![TriadCenterClass::Aliphatic, TriadCenterClass::Aromatic],
             flank_modes: vec![TriadFlankMode::ParallelBias, TriadFlankMode::MixedFlank],
             exclude_arg: false,
+            excluded_residues: Vec::new(),
+            target_states: default_trimer_tetramer_targets(),
             small_outer_bonus: 0.75,
             monomer_specificity_weight: 0.45,
             flank_charge_weight: 1.2,
@@ -287,6 +327,25 @@ impl Default for TriadWorkflowConfig {
             seed: 42,
             threads: None,
         }
+    }
+}
+
+impl TriadWorkflowConfig {
+    /// Returns the union of `excluded_residues` and `{Arg}` when `exclude_arg` is set.
+    pub fn effective_excluded_set(&self) -> HashSet<CanonicalResidue> {
+        let mut excluded: HashSet<CanonicalResidue> =
+            self.excluded_residues.iter().copied().collect();
+        if self.exclude_arg {
+            excluded.insert(CanonicalResidue::Arg);
+        }
+        excluded
+    }
+
+    /// Returns `true` if `state` matches any configured target symmetry in `target_states`.
+    pub fn is_target_state(&self, state: &OligomerState) -> bool {
+        self.target_states
+            .iter()
+            .any(|t| t.symmetry == state.symmetry)
     }
 }
 
@@ -319,6 +378,9 @@ pub struct TriadMonomerCandidate {
     pub best_competitor_state: String,
     pub competitor_assoc_per_chain: f64,
     pub selectivity_gap: f64,
+    pub runner_up_state: String,
+    pub runner_up_assoc_per_chain: f64,
+    pub state_selectivity_gap: f64,
 }
 
 /// Full Stage-3B DE evaluation for one `(candidate, state)` pair in the triad workflow.
@@ -353,6 +415,8 @@ pub struct TriadOligomerEval {
     pub last_gen_drop_per_chain: f64,
     pub final_pop_std_per_chain: f64,
     pub boundary_hits: usize,
+    #[serde(default)]
+    pub e_3d_hand_gap: f64,
     #[serde(skip)]
     pub best_pdb: String,
 }
@@ -387,7 +451,7 @@ impl TriadWorkflowReport {
         for m in self.monomers.iter().filter(|m| m.promoted_to_de) {
             let gate = if m.passed_hand_gate { "PASS" } else { "LOW_GAP" };
             out.push_str(&format!(
-                "\n[Cand #{:02}] {} ({}, {}, triad={}, net={:+})\n  flanks L=[{}] R=[{}] | E_R={:.3} E_L={:.3} gap={:+.3} [{}]\n  Best Target ({}) dE={:+.3}/ch | Best Competitor ({}) dE={:+.3}/ch | sel={:+.3}\n",
+                "\n[Cand #{:02}] {} ({}, {}, triad={}, net={:+})\n  flanks L=[{}] R=[{}] | E_R={:.3} E_L={:.3} gap={:+.3} [{}]\n  Best Target ({}) dE={:+.3}/ch | Best Competitor ({}) dE={:+.3}/ch | sel={:+.3} | state_sel={:+.3} (vs {})\n",
                 m.candidate_id,
                 m.sequence_with_caps,
                 m.center_class.label(),
@@ -405,6 +469,8 @@ impl TriadWorkflowReport {
                 m.best_competitor_state,
                 m.competitor_assoc_per_chain,
                 m.selectivity_gap,
+                m.state_selectivity_gap,
+                m.runner_up_state,
             ));
         }
         out
@@ -413,11 +479,11 @@ impl TriadWorkflowReport {
     /// Exports monomer screening table (`water_triad_{sched}_monomers.csv`).
     pub fn monomer_csv(&self) -> String {
         let mut out = String::from(
-            "candidate_id,sequence_with_caps,sequence_core,schedule,center_class,flank_mode,triad_motif,left_flank_codes,right_flank_codes,net_charge,aligned_phi_deg,surr_target_dE,surr_hand_gap,e_3d_right,e_3d_left_decoy,e_3d_hand_gap,passed_hand_gate,promoted_to_de,coarse_target_de_assoc,coarse_selectivity_gap,best_target_state,target_assoc_per_chain,best_competitor_state,competitor_assoc_per_chain,selectivity_gap\n",
+            "candidate_id,sequence_with_caps,sequence_core,schedule,center_class,flank_mode,triad_motif,left_flank_codes,right_flank_codes,net_charge,aligned_phi_deg,surr_target_dE,surr_hand_gap,e_3d_right,e_3d_left_decoy,e_3d_hand_gap,passed_hand_gate,promoted_to_de,coarse_target_de_assoc,coarse_selectivity_gap,best_target_state,target_assoc_per_chain,best_competitor_state,competitor_assoc_per_chain,selectivity_gap,runner_up_state,runner_up_assoc_per_chain,state_selectivity_gap\n",
         );
         for m in &self.monomers {
             out.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{:.3},{:.4},{:.4},{:.6},{:.6},{:.6},{},{},{:.6},{:.6},{},{:.6},{},{:.6},{:.6}\n",
+                "{},{},{},{},{},{},{},{},{},{},{:.3},{:.4},{:.4},{:.6},{:.6},{:.6},{},{},{:.6},{:.6},{},{:.6},{},{:.6},{:.6},{},{:.6},{:.6}\n",
                 m.candidate_id,
                 m.sequence_with_caps,
                 m.sequence_core,
@@ -443,6 +509,9 @@ impl TriadWorkflowReport {
                 m.best_competitor_state,
                 m.competitor_assoc_per_chain,
                 m.selectivity_gap,
+                m.runner_up_state,
+                m.runner_up_assoc_per_chain,
+                m.state_selectivity_gap,
             ));
         }
         out
@@ -491,6 +560,45 @@ impl TriadWorkflowReport {
     }
 }
 
+struct TriadResiduePools {
+    small_outer: Vec<CanonicalResidue>,
+    center_aliphatic: Vec<CanonicalResidue>,
+    center_aromatic: Vec<CanonicalResidue>,
+    uncharged_ext: Vec<CanonicalResidue>,
+    pos_choices: Vec<CanonicalResidue>,
+    neg_choices: Vec<CanonicalResidue>,
+    ext_spacer_choices: Vec<CanonicalResidue>,
+}
+
+impl TriadResiduePools {
+    fn for_config(config: &TriadWorkflowConfig) -> Self {
+        let excluded = config.effective_excluded_set();
+        let filter_slice = |items: &[CanonicalResidue]| -> Vec<CanonicalResidue> {
+            items
+                .iter()
+                .copied()
+                .filter(|aa| !excluded.contains(aa))
+                .collect()
+        };
+        Self {
+            small_outer: filter_slice(&SMALL_OUTER),
+            center_aliphatic: filter_slice(TriadCenterClass::Aliphatic.allowed_center_residues()),
+            center_aromatic: filter_slice(TriadCenterClass::Aromatic.allowed_center_residues()),
+            uncharged_ext: filter_slice(&UNCHARGED_EXT),
+            pos_choices: filter_slice(&[CanonicalResidue::Lys, CanonicalResidue::Arg]),
+            neg_choices: filter_slice(&NEG_CHARGED),
+            ext_spacer_choices: filter_slice(&POLAR_EXTERIOR),
+        }
+    }
+
+    fn center_choices(&self, class: TriadCenterClass) -> &[CanonicalResidue] {
+        match class {
+            TriadCenterClass::Aliphatic => &self.center_aliphatic,
+            TriadCenterClass::Aromatic => &self.center_aromatic,
+        }
+    }
+}
+
 fn validate_config(config: &TriadWorkflowConfig) -> Result<(), OligomerError> {
     if config.schedule == RepeatSchedule::Free {
         return Err(OligomerError::InvalidConfig(
@@ -505,10 +613,39 @@ fn validate_config(config: &TriadWorkflowConfig) -> Result<(), OligomerError> {
     if config.center_classes.is_empty()
         || config.flank_modes.is_empty()
         || config.states.is_empty()
+        || config.target_states.is_empty()
     {
         return Err(OligomerError::InvalidConfig(
-            "center_classes, flank_modes, and states must be non-empty".to_string(),
+            "center_classes, flank_modes, states, and target_states must be non-empty".to_string(),
         ));
+    }
+    for t in &config.target_states {
+        if !config.states.iter().any(|s| s.symmetry == t.symmetry) {
+            return Err(OligomerError::InvalidConfig(format!(
+                "target state '{}' is not present in states panel",
+                t.label
+            )));
+        }
+    }
+    let pools = TriadResiduePools::for_config(config);
+    if pools.small_outer.is_empty()
+        || pools.uncharged_ext.is_empty()
+        || pools.pos_choices.is_empty()
+        || pools.neg_choices.is_empty()
+        || pools.ext_spacer_choices.is_empty()
+    {
+        return Err(OligomerError::InvalidConfig(
+            "excluded_residues leaves one or more required triad/flank/exterior residue pools empty"
+                .to_string(),
+        ));
+    }
+    for &cc in &config.center_classes {
+        if pools.center_choices(cc).is_empty() {
+            return Err(OligomerError::InvalidConfig(format!(
+                "excluded_residues leaves center class '{}' pool empty",
+                cc.label()
+            )));
+        }
     }
     if config.coarse_pool_size == 0
         || config.top_de == 0
@@ -633,6 +770,18 @@ struct TriadStage1Hit {
     obj_score: f64,
 }
 
+fn choose_balanced_charged(
+    pos_choices: &[CanonicalResidue],
+    neg_choices: &[CanonicalResidue],
+    rng: &mut ChaCha8Rng,
+) -> CanonicalResidue {
+    if rng.random_bool(0.5) {
+        *pos_choices.choose(rng).unwrap()
+    } else {
+        *neg_choices.choose(rng).unwrap()
+    }
+}
+
 fn generate_stage1_triad_class(
     layout: &TriadLayout,
     center_class: TriadCenterClass,
@@ -641,45 +790,37 @@ fn generate_stage1_triad_class(
     config: &TriadWorkflowConfig,
     rng: &mut ChaCha8Rng,
 ) -> Vec<TriadStage1Hit> {
-    let pos_choices: Vec<CanonicalResidue> = if config.exclude_arg {
-        vec![CanonicalResidue::Lys]
-    } else {
-        vec![CanonicalResidue::Lys, CanonicalResidue::Arg]
-    };
-    let mut all_charged = pos_choices.clone();
-    all_charged.extend_from_slice(&NEG_CHARGED);
-
-    let ext_spacer_choices: Vec<CanonicalResidue> = POLAR_EXTERIOR
-        .iter()
-        .copied()
-        .filter(|&a| !config.exclude_arg || a != CanonicalResidue::Arg)
-        .collect();
-    let center_choices = center_class.allowed_center_residues();
+    let pools = TriadResiduePools::for_config(config);
+    let center_choices = pools.center_choices(center_class);
 
     let mut chrom = TriadChromosome {
-        outer_left: *SMALL_OUTER.choose(rng).unwrap(),
+        outer_left: *pools.small_outer.choose(rng).unwrap(),
         center: *center_choices.choose(rng).unwrap(),
-        outer_right: *SMALL_OUTER.choose(rng).unwrap(),
-        base_left: *UNCHARGED_EXT.choose(rng).unwrap(),
-        base_right: *UNCHARGED_EXT.choose(rng).unwrap(),
-        base_back: *UNCHARGED_EXT.choose(rng).unwrap(),
+        outer_right: *pools.small_outer.choose(rng).unwrap(),
+        base_left: *pools.uncharged_ext.choose(rng).unwrap(),
+        base_right: *pools.uncharged_ext.choose(rng).unwrap(),
+        base_back: *pools.uncharged_ext.choose(rng).unwrap(),
         left_overrides: [None; 4],
         right_overrides: [None; 4],
         back_overrides: [None; 4],
-        spacer: *UNCHARGED_EXT.choose(rng).unwrap(),
+        spacer: *pools.uncharged_ext.choose(rng).unwrap(),
     };
 
     for t in 0..4 {
         if rng.random_bool(0.5) {
             chrom.left_overrides[t] = Some(match flank_mode {
-                TriadFlankMode::ParallelBias => *pos_choices.choose(rng).unwrap(),
-                TriadFlankMode::MixedFlank => *all_charged.choose(rng).unwrap(),
+                TriadFlankMode::ParallelBias => *pools.pos_choices.choose(rng).unwrap(),
+                TriadFlankMode::MixedFlank => {
+                    choose_balanced_charged(&pools.pos_choices, &pools.neg_choices, rng)
+                }
             });
         }
         if rng.random_bool(0.5) {
             chrom.right_overrides[t] = Some(match flank_mode {
-                TriadFlankMode::ParallelBias => *NEG_CHARGED.choose(rng).unwrap(),
-                TriadFlankMode::MixedFlank => *all_charged.choose(rng).unwrap(),
+                TriadFlankMode::ParallelBias => *pools.neg_choices.choose(rng).unwrap(),
+                TriadFlankMode::MixedFlank => {
+                    choose_balanced_charged(&pools.pos_choices, &pools.neg_choices, rng)
+                }
             });
         }
     }
@@ -717,9 +858,9 @@ fn generate_stage1_triad_class(
             chrom.right_overrides[t] = None;
             chrom.back_overrides[t] = None;
         }
-        chrom.left_overrides[1] = Some(*pos_choices.choose(rng).unwrap());
-        chrom.right_overrides[1] = Some(*NEG_CHARGED.choose(rng).unwrap());
-        chrom.spacer = *UNCHARGED_EXT.choose(rng).unwrap();
+        chrom.left_overrides[1] = Some(*pools.pos_choices.choose(rng).unwrap());
+        chrom.right_overrides[1] = Some(*pools.neg_choices.choose(rng).unwrap());
+        chrom.spacer = *pools.uncharged_ext.choose(rng).unwrap();
     }
 
     let Some(mut cur) = eval_chrom(&chrom) else {
@@ -745,17 +886,17 @@ fn generate_stage1_triad_class(
 
         if mv < 0.20 {
             if rng.random_bool(0.5) {
-                next.outer_left = *SMALL_OUTER.choose(rng).unwrap();
+                next.outer_left = *pools.small_outer.choose(rng).unwrap();
             } else {
-                next.outer_right = *SMALL_OUTER.choose(rng).unwrap();
+                next.outer_right = *pools.small_outer.choose(rng).unwrap();
             }
         } else if mv < 0.35 {
             next.center = *center_choices.choose(rng).unwrap();
         } else if mv < 0.55 {
             match rng.random_range(0..3) {
-                0 => next.base_left = *UNCHARGED_EXT.choose(rng).unwrap(),
-                1 => next.base_right = *UNCHARGED_EXT.choose(rng).unwrap(),
-                _ => next.base_back = *UNCHARGED_EXT.choose(rng).unwrap(),
+                0 => next.base_left = *pools.uncharged_ext.choose(rng).unwrap(),
+                1 => next.base_right = *pools.uncharged_ext.choose(rng).unwrap(),
+                _ => next.base_back = *pools.uncharged_ext.choose(rng).unwrap(),
             }
         } else if mv < 0.95 || layout.spacer_indices.is_empty() {
             let t = rng.random_range(0..4);
@@ -765,8 +906,12 @@ fn generate_stage1_triad_class(
                         None
                     } else {
                         Some(match flank_mode {
-                            TriadFlankMode::ParallelBias => *pos_choices.choose(rng).unwrap(),
-                            TriadFlankMode::MixedFlank => *all_charged.choose(rng).unwrap(),
+                            TriadFlankMode::ParallelBias => *pools.pos_choices.choose(rng).unwrap(),
+                            TriadFlankMode::MixedFlank => choose_balanced_charged(
+                                &pools.pos_choices,
+                                &pools.neg_choices,
+                                rng,
+                            ),
                         })
                     };
                 }
@@ -775,8 +920,12 @@ fn generate_stage1_triad_class(
                         None
                     } else {
                         Some(match flank_mode {
-                            TriadFlankMode::ParallelBias => *NEG_CHARGED.choose(rng).unwrap(),
-                            TriadFlankMode::MixedFlank => *all_charged.choose(rng).unwrap(),
+                            TriadFlankMode::ParallelBias => *pools.neg_choices.choose(rng).unwrap(),
+                            TriadFlankMode::MixedFlank => choose_balanced_charged(
+                                &pools.pos_choices,
+                                &pools.neg_choices,
+                                rng,
+                            ),
                         })
                     };
                 }
@@ -784,12 +933,16 @@ fn generate_stage1_triad_class(
                     next.back_overrides[t] = if rng.random_bool(0.6) {
                         None
                     } else {
-                        Some(*all_charged.choose(rng).unwrap())
+                        Some(choose_balanced_charged(
+                            &pools.pos_choices,
+                            &pools.neg_choices,
+                            rng,
+                        ))
                     };
                 }
             }
         } else {
-            next.spacer = *ext_spacer_choices.choose(rng).unwrap();
+            next.spacer = *pools.ext_spacer_choices.choose(rng).unwrap();
         }
 
         let Some(next_hit) = eval_chrom(&next) else {
@@ -863,18 +1016,18 @@ fn coarse_grid_for_triad_state(
 }
 
 fn summarize_triad_coarse_state_scores(
-    states: &[OligomerState],
+    config: &TriadWorkflowConfig,
     best_coarse: &HashMap<(usize, usize), (f64, f64, f64, f64)>,
     cand_idx: usize,
     seed_e_r: f64,
 ) -> (f64, f64) {
     let mut tgt_best = f64::INFINITY;
     let mut comp_best = f64::INFINITY;
-    for (si, st) in states.iter().enumerate() {
+    for (si, st) in config.states.iter().enumerate() {
         let de = best_coarse.get(&(cand_idx, si)).map_or(f64::INFINITY, |v| {
             v.3 / (st.num_chains() as f64) - seed_e_r
         });
-        if is_trimer_tetramer_target(st) {
+        if config.is_target_state(st) {
             if de < tgt_best {
                 tgt_best = de;
             }
@@ -888,6 +1041,168 @@ fn summarize_triad_coarse_state_scores(
         0.0
     };
     (tgt_best, gap)
+}
+
+fn select_diverse_triad_tiered<T, FS, FM, FF, FT>(
+    ranked: Vec<T>,
+    target_n: usize,
+    max_seq_identity: f64,
+    min_per_stratum: usize,
+    seq_fn: FS,
+    motif_key_fn: FM,
+    flank_motif_key_fn: FF,
+    stratum_fn: FT,
+) -> Vec<T>
+where
+    FS: Fn(&T) -> &str,
+    FM: Fn(&T) -> String,
+    FF: Fn(&T) -> String,
+    FT: Fn(&T) -> String,
+{
+    if target_n == 0 || ranked.is_empty() {
+        return Vec::new();
+    }
+    let n = ranked.len();
+    let seqs: Vec<String> = ranked.iter().map(|item| seq_fn(item).to_string()).collect();
+    let motifs: Vec<String> = ranked.iter().map(&motif_key_fn).collect();
+    let flank_motifs: Vec<String> = ranked.iter().map(&flank_motif_key_fn).collect();
+    let strata: Vec<String> = ranked.iter().map(&stratum_fn).collect();
+
+    // Tier 1: distinct center_class:motif via stratified diversity
+    let tier1_cfg = DiversityConfig {
+        max_seq_identity,
+        require_distinct_interface: true,
+        min_per_stratum,
+    };
+    let tier1_items: Vec<(usize, String)> = (0..n).map(|i| (i, seqs[i].clone())).collect();
+    let tier1_idx: Vec<usize> = select_diverse_top_n(
+        tier1_items,
+        target_n,
+        &tier1_cfg,
+        |item| item.1.as_str(),
+        |item| motifs[item.0].clone(),
+        |item| strata[item.0].clone(),
+    )
+    .into_iter()
+    .map(|(i, _)| i)
+    .collect();
+
+    let mut used = vec![false; n];
+    let mut selected_indices = Vec::with_capacity(target_n.min(n));
+    let mut accepted_seqs = Vec::with_capacity(target_n.min(n));
+    let mut seen_flank_motifs: HashSet<String> = HashSet::new();
+
+    for idx in tier1_idx {
+        used[idx] = true;
+        selected_indices.push(idx);
+        accepted_seqs.push(seqs[idx].clone());
+        seen_flank_motifs.insert(flank_motifs[idx].clone());
+    }
+
+    let mut fill_tier = |keys: Option<&[String]>, seen: &mut HashSet<String>| {
+        if selected_indices.len() >= target_n {
+            return;
+        }
+        let mut stratum_order: Vec<String> = Vec::new();
+        let mut by_stratum: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, st) in strata.iter().enumerate() {
+            if !by_stratum.contains_key(st) {
+                stratum_order.push(st.clone());
+            }
+            by_stratum.entry(st.clone()).or_default().push(idx);
+        }
+        let mut cursors: HashMap<String, usize> = HashMap::new();
+        let mut accepted_per_stratum: HashMap<String, usize> = HashMap::new();
+        for &idx in &selected_indices {
+            *accepted_per_stratum.entry(strata[idx].clone()).or_insert(0) += 1;
+        }
+
+        let try_accept = |idx: usize,
+                          accepted_seqs: &mut Vec<String>,
+                          seen: &mut HashSet<String>,
+                          selected_indices: &mut Vec<usize>,
+                          used: &mut [bool]|
+         -> bool {
+            if used[idx] {
+                return false;
+            }
+            if let Some(k) = keys
+                && seen.contains(&k[idx])
+            {
+                return false;
+            }
+            if !accepted_seqs
+                .iter()
+                .all(|s| sequence_identity(&seqs[idx], s) <= max_seq_identity + 1e-12)
+            {
+                return false;
+            }
+            used[idx] = true;
+            selected_indices.push(idx);
+            accepted_seqs.push(seqs[idx].clone());
+            if let Some(k) = keys {
+                seen.insert(k[idx].clone());
+            }
+            true
+        };
+
+        for round in 0..min_per_stratum {
+            let mut progressed = false;
+            for st in &stratum_order {
+                if selected_indices.len() >= target_n {
+                    break;
+                }
+                if accepted_per_stratum.get(st).copied().unwrap_or(0) > round {
+                    continue;
+                }
+                let list = &by_stratum[st];
+                let cur = cursors.entry(st.clone()).or_insert(0);
+                while *cur < list.len() {
+                    let idx = list[*cur];
+                    *cur += 1;
+                    if try_accept(
+                        idx,
+                        &mut accepted_seqs,
+                        seen,
+                        &mut selected_indices,
+                        &mut used,
+                    ) {
+                        *accepted_per_stratum.entry(st.clone()).or_insert(0) += 1;
+                        progressed = true;
+                        break;
+                    }
+                }
+            }
+            if !progressed || selected_indices.len() >= target_n {
+                break;
+            }
+        }
+
+        for idx in 0..n {
+            if selected_indices.len() >= target_n {
+                break;
+            }
+            let _ = try_accept(
+                idx,
+                &mut accepted_seqs,
+                seen,
+                &mut selected_indices,
+                &mut used,
+            );
+        }
+    };
+
+    // Tier 2: distinct (center_class, flank_mode, motif)
+    fill_tier(Some(&flank_motifs), &mut seen_flank_motifs);
+    // Tier 3: relax distinct interface, keeping sequence identity threshold
+    let mut empty_seen = HashSet::new();
+    fill_tier(None, &mut empty_seen);
+
+    let mut opt_items: Vec<Option<T>> = ranked.into_iter().map(Some).collect();
+    selected_indices
+        .into_iter()
+        .filter_map(|idx| opt_items[idx].take())
+        .collect()
 }
 
 fn run_triad_workflow_inner<F: ForceField + ?Sized>(
@@ -959,17 +1274,21 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
         .collect();
 
     let stage2_target = (config.coarse_pool_size * 2).max(16);
-    let pre_div = DiversityConfig {
-        max_seq_identity: (config.max_seq_identity + 0.05).min(0.92),
-        require_distinct_interface: true,
-        min_per_stratum: (stage2_target / class_jobs.len().max(1)).max(1),
-    };
-    let mut stage2_pool = select_diverse_top_n(
+    let mut stage2_pool = select_diverse_triad_tiered(
         deduped,
         stage2_target,
-        &pre_div,
+        (config.max_seq_identity + 0.05).min(0.92),
+        (stage2_target / class_jobs.len().max(1)).max(1),
         |h| h.seq_core.as_str(),
         |h| format!("{}:{}", h.center_class.label(), h.motif),
+        |h| {
+            format!(
+                "{}:{}:{}",
+                h.center_class.label(),
+                h.flank_mode.label(),
+                h.motif
+            )
+        },
         |h| format!("{}:{}", h.center_class.label(), h.flank_mode.label()),
     );
     if stage2_pool.is_empty() {
@@ -1038,17 +1357,21 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
             .then_with(|| a.seq_with_caps.cmp(&b.seq_with_caps))
     });
 
-    let stage2_div = DiversityConfig {
-        max_seq_identity: config.max_seq_identity,
-        require_distinct_interface: true,
-        min_per_stratum: (config.coarse_pool_size / class_jobs.len().max(1)).max(1),
-    };
-    seeds = select_diverse_top_n(
+    seeds = select_diverse_triad_tiered(
         seeds,
         config.coarse_pool_size,
-        &stage2_div,
+        config.max_seq_identity,
+        (config.coarse_pool_size / class_jobs.len().max(1)).max(1),
         |s| s.seq_with_caps.as_str(),
         |s| format!("{}:{}", s.center_class.label(), s.triad_motif),
+        |s| {
+            format!(
+                "{}:{}:{}",
+                s.center_class.label(),
+                s.flank_mode.label(),
+                s.triad_motif
+            )
+        },
         |s| format!("{}:{}", s.center_class.label(), s.flank_mode.label()),
     );
 
@@ -1133,7 +1456,7 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
     let mut coarse_sel_gap = vec![0.0_f64; seeds.len()];
     for (ci, seed) in seeds.iter().enumerate() {
         let (tgt, gap) =
-            summarize_triad_coarse_state_scores(&config.states, &best_coarse, ci, seed.e_r);
+            summarize_triad_coarse_state_scores(config, &best_coarse, ci, seed.e_r);
         coarse_target_assoc[ci] = tgt;
         coarse_sel_gap[ci] = gap;
     }
@@ -1218,6 +1541,10 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
         for mut rec in records {
             if let Some(&ci) = seq_to_ci.get(rec.sequence_with_caps.as_str()) {
                 rec.eval.candidate_id = ci + 1;
+                rec.eval.is_target_state = config.states.iter().find(|s| s.label == rec.eval.state_label).is_some_and(|s| config.is_target_state(s));
+                if rec.eval.e_3d_hand_gap == 0.0 {
+                    rec.eval.e_3d_hand_gap = seeds[ci].hand_gap;
+                }
                 rec.eval.best_pdb = rec.best_pdb;
                 cached_de.insert((rec.sequence_with_caps, rec.state_label), (ci, rec.eval));
             }
@@ -1322,7 +1649,7 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
                 state_label: state.label.clone(),
                 num_chains: m_chains,
                 is_parallel: state.is_parallel(),
-                is_target_state: is_trimer_tetramer_target(state),
+                is_target_state: config.is_target_state(state),
                 coarse_best_radius: coarse_r,
                 coarse_best_pitch: coarse_p,
                 opt_radius: h0.bundle_radius,
@@ -1342,6 +1669,7 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
                 last_gen_drop_per_chain: conv.last_gen_drop_per_chain,
                 final_pop_std_per_chain: conv.final_pop_std_per_chain,
                 boundary_hits: conv.boundary_hits,
+                e_3d_hand_gap: seed.hand_gap,
                 best_pdb: opt_res.best_pdb,
             };
             if let Some(ckpt) = &store {
@@ -1370,7 +1698,7 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
 
     let mut monomers_out = Vec::with_capacity(seeds.len());
     for (ci, seed) in seeds.iter().enumerate() {
-        let (best_tgt_st, tgt_de, best_comp_st, comp_de, sel_gap) =
+        let (best_tgt_st, tgt_de, best_comp_st, comp_de, sel_gap, runner_st, runner_de, state_gap) =
             if let Some(evals) = de_by_cand.get(&ci) {
                 let tgt = evals
                     .iter()
@@ -1380,19 +1708,33 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
                     .iter()
                     .filter(|e| !e.is_target_state)
                     .min_by(|a, b| a.de_assoc_per_chain.total_cmp(&b.de_assoc_per_chain));
+                let t_label = tgt.map_or_else(|| "none".to_string(), |e| e.state_label.clone());
+                let runner = evals
+                    .iter()
+                    .filter(|e| e.state_label != t_label)
+                    .min_by(|a, b| a.de_assoc_per_chain.total_cmp(&b.de_assoc_per_chain));
                 let t_de = tgt.map_or(f64::NAN, |e| e.de_assoc_per_chain);
                 let c_de = comp.map_or(f64::NAN, |e| e.de_assoc_per_chain);
+                let r_de = runner.map_or(f64::NAN, |e| e.de_assoc_per_chain);
                 let gap = if t_de.is_finite() && c_de.is_finite() {
                     c_de - t_de
                 } else {
                     0.0
                 };
+                let s_gap = if t_de.is_finite() && r_de.is_finite() {
+                    r_de - t_de
+                } else {
+                    0.0
+                };
                 (
-                    tgt.map_or_else(|| "none".to_string(), |e| e.state_label.clone()),
+                    t_label,
                     t_de,
                     comp.map_or_else(|| "none".to_string(), |e| e.state_label.clone()),
                     c_de,
                     gap,
+                    runner.map_or_else(|| "none".to_string(), |e| e.state_label.clone()),
+                    r_de,
+                    s_gap,
                 )
             } else {
                 (
@@ -1401,6 +1743,9 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
                     "coarse_only".to_string(),
                     f64::NAN,
                     coarse_sel_gap[ci],
+                    "coarse_only".to_string(),
+                    f64::NAN,
+                    f64::NAN,
                 )
             };
 
@@ -1430,6 +1775,9 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
             best_competitor_state: best_comp_st,
             competitor_assoc_per_chain: comp_de,
             selectivity_gap: sel_gap,
+            runner_up_state: runner_st,
+            runner_up_assoc_per_chain: runner_de,
+            state_selectivity_gap: state_gap,
         });
     }
 
@@ -1613,8 +1961,165 @@ mod tests {
             let total = (per_chain + (-100.0)) * (st.num_chains() as f64);
             best_coarse.insert((0, si), (10.0, -140.0, 0.0, total));
         }
-        let (tgt, gap) = summarize_triad_coarse_state_scores(&states, &best_coarse, 0, -100.0);
+        let cfg = TriadWorkflowConfig::default();
+        let (tgt, gap) = summarize_triad_coarse_state_scores(&cfg, &best_coarse, 0, -100.0);
         assert!((tgt - (-12.0)).abs() < 1e-6);
         assert!((gap - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn synthesis_friendly_exclusions_forbid_r_h_t_in_6x4_and_6766() {
+        let model = crate::design::tests::synthetic_surrogate();
+        let forbidden = [
+            CanonicalResidue::Arg,
+            CanonicalResidue::His,
+            CanonicalResidue::Thr,
+        ];
+        for schedule in [RepeatSchedule::Repeat6x4, RepeatSchedule::Repeat6766] {
+            let layout = TriadLayout::build(schedule).unwrap();
+            let cfg = TriadWorkflowConfig {
+                schedule,
+                excluded_residues: synthesis_friendly_exclusions(),
+                sa_steps: 400,
+                ..TriadWorkflowConfig::default()
+            };
+            validate_config(&cfg).unwrap();
+            for cc in [TriadCenterClass::Aliphatic, TriadCenterClass::Aromatic] {
+                for fm in [TriadFlankMode::ParallelBias, TriadFlankMode::MixedFlank] {
+                    let mut rng = ChaCha8Rng::seed_from_u64(42);
+                    let hits = generate_stage1_triad_class(&layout, cc, fm, &model, &cfg, &mut rng);
+                    assert!(!hits.is_empty());
+                    for hit in &hits {
+                        for &ix in &hit.indices {
+                            let aa = CHEM_GROUP_ORDER[ix];
+                            assert!(
+                                !forbidden.contains(&aa),
+                                "forbidden residue {aa:?} appeared in {schedule:?}/{cc:?}/{fm:?}"
+                            );
+                            if residue_formal_charge(aa) > 0 {
+                                assert_eq!(aa, CanonicalResidue::Lys);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn validate_config_rejects_empty_pools_and_invalid_targets() {
+        let no_pos = TriadWorkflowConfig {
+            excluded_residues: vec![CanonicalResidue::Lys, CanonicalResidue::Arg],
+            ..TriadWorkflowConfig::default()
+        };
+        assert!(validate_config(&no_pos).is_err());
+
+        let no_neg = TriadWorkflowConfig {
+            excluded_residues: vec![CanonicalResidue::Asp, CanonicalResidue::Glu],
+            ..TriadWorkflowConfig::default()
+        };
+        assert!(validate_config(&no_neg).is_err());
+
+        let no_outer = TriadWorkflowConfig {
+            excluded_residues: vec![
+                CanonicalResidue::Ala,
+                CanonicalResidue::Ser,
+                CanonicalResidue::Thr,
+                CanonicalResidue::Val,
+            ],
+            ..TriadWorkflowConfig::default()
+        };
+        assert!(validate_config(&no_outer).is_err());
+
+        let empty_targets = TriadWorkflowConfig {
+            target_states: Vec::new(),
+            ..TriadWorkflowConfig::default()
+        };
+        assert!(validate_config(&empty_targets).is_err());
+
+        let missing_target = TriadWorkflowConfig {
+            target_states: vec![OligomerState::parse("C7").unwrap()],
+            ..TriadWorkflowConfig::default()
+        };
+        assert!(validate_config(&missing_target).is_err());
+    }
+
+    #[test]
+    fn dimer_trimer_tetramer_targets_classify_c2_d1_c3_d2_c4_against_higher_oligomers() {
+        let cfg = TriadWorkflowConfig {
+            target_states: default_dimer_trimer_tetramer_targets(),
+            ..TriadWorkflowConfig::default()
+        };
+        let targets: Vec<&str> = cfg
+            .states
+            .iter()
+            .filter(|s| cfg.is_target_state(s))
+            .map(|s| s.label.as_str())
+            .collect();
+        let comps: Vec<&str> = cfg
+            .states
+            .iter()
+            .filter(|s| !cfg.is_target_state(s))
+            .map(|s| s.label.as_str())
+            .collect();
+        assert_eq!(targets, vec!["C2", "D1", "C3", "D2", "C4"]);
+        assert_eq!(comps, vec!["C5", "C6", "D3"]);
+
+        let mut best_coarse = HashMap::new();
+        for (si, st) in cfg.states.iter().enumerate() {
+            let per_chain = match st.label.as_str() {
+                "C2" => -11.0,
+                "D2" => -9.5,
+                "C5" => -6.0,
+                _ => -4.0,
+            };
+            let total = (per_chain - 100.0) * (st.num_chains() as f64);
+            best_coarse.insert((0, si), (10.0, -140.0, 0.0, total));
+        }
+        let (tgt, gap) = summarize_triad_coarse_state_scores(&cfg, &best_coarse, 0, -100.0);
+        assert!((tgt - (-11.0)).abs() < 1e-6);
+        assert!((gap - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tiered_diversity_fills_beyond_54_unique_motifs() {
+        #[derive(Clone)]
+        struct Item {
+            seq: String,
+            motif: String,
+            flank_motif: String,
+            stratum: String,
+        }
+        let mut items = Vec::new();
+        let alphabet: Vec<char> = "ACDEFGIKLMNPQSVWY".chars().collect();
+        let mut rng = ChaCha8Rng::seed_from_u64(99);
+        for idx in 0..120 {
+            let motif_id = idx % 54;
+            let flank_id = (idx / 54) % 2;
+            let mut seq = String::new();
+            for pos in 0..24 {
+                let c = *alphabet.choose(&mut rng).unwrap();
+                seq.push(if pos % 2 == 0 { c } else { c.to_ascii_lowercase() });
+            }
+            items.push(Item {
+                seq,
+                motif: format!("m{motif_id}"),
+                flank_motif: format!("m{motif_id}:f{flank_id}"),
+                stratum: format!("s{}", idx % 4),
+            });
+        }
+        let selected = select_diverse_triad_tiered(
+            items,
+            80,
+            0.85,
+            20,
+            |i| i.seq.as_str(),
+            |i| i.motif.clone(),
+            |i| i.flank_motif.clone(),
+            |i| i.stratum.clone(),
+        );
+        assert_eq!(selected.len(), 80);
+        let unique_motifs: HashSet<String> = selected.iter().map(|i| i.motif.clone()).collect();
+        assert_eq!(unique_motifs.len(), 54);
     }
 }

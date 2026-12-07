@@ -21,11 +21,12 @@ use betahelixbuilder::{
     RepeatSchedule, ScoredStructure, SeamComposition, SeamPattern, SeamWidth, Sequence, ShardSpec,
     Symmetry, TriadDeCheckpointRecord, TriadOligomerEval, TriadWorkflowConfig, TwistMode,
     build_beta_helix, build_bundle, bundle_target_sequences, bundle_to_pdb_string,
-    design_abcdef_hexamers, design_hexamers, design_membrane_oligomers, design_oligomers,
-    design_repeat_triad_oligomers, design_sequences, evaluate_bundle, interaction_energy,
-    internal_energy, kabsch_rmsd, load_or_build_surrogate, optimize_bundle, pack_bundle,
-    pack_bundle_to_structure, pack_chain, pack_chain_to_structure, probe_pair_interactions,
-    resolve_daspr_available, run_monomer_campaign, select_diverse_top_n, to_pdb_string,
+    default_dimer_trimer_tetramer_targets, default_trimer_tetramer_targets, design_abcdef_hexamers,
+    design_hexamers, design_membrane_oligomers, design_oligomers, design_repeat_triad_oligomers,
+    design_sequences, evaluate_bundle, interaction_energy, internal_energy, kabsch_rmsd,
+    load_or_build_surrogate, optimize_bundle, pack_bundle, pack_bundle_to_structure, pack_chain,
+    pack_chain_to_structure, probe_pair_interactions, resolve_daspr_available,
+    run_monomer_campaign, select_diverse_top_n, synthesis_friendly_exclusions, to_pdb_string,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
@@ -1185,6 +1186,8 @@ enum CliCampaignGoal {
     WaterOligomer,
     /// Goal (ii-b): repetitive 3-residue triad water-soluble trimers/tetramers (C3, C4, D2).
     WaterTrimerTetramer,
+    /// Goal (ii-c): repetitive 3-residue triad water-soluble dimers/trimers/tetramers (C2, D1, C3, D2, C4).
+    WaterDimerTrimerTetramer,
     /// Goal (iii): transmembrane single-pass oligomers (38-48 res, C4-C7).
     MembraneOligomer,
 }
@@ -1195,6 +1198,7 @@ impl CliCampaignGoal {
             Self::Monomer => "monomer",
             Self::WaterOligomer => "water_oligomer",
             Self::WaterTrimerTetramer => "water_trimer_tetramer",
+            Self::WaterDimerTrimerTetramer => "water_dimer_trimer_tetramer",
             Self::MembraneOligomer => "membrane_oligomer",
         }
     }
@@ -1429,6 +1433,26 @@ struct CampaignArgs {
 
     #[arg(long)]
     legacy_electrostatics: bool,
+
+    /// Hard-exclude R, H, and T for synthesis-friendly SPPS sequences (favoring K, N, S).
+    #[arg(long)]
+    synthesis_friendly: bool,
+
+    /// Comma-separated one-letter amino acid codes to hard-exclude (e.g. `R,H,T`).
+    #[arg(long)]
+    exclude_aa: Option<String>,
+
+    /// Exclude Arginine (`R`/`r`), favoring Lysine (`K`/`k`).
+    #[arg(long)]
+    exclude_arg: bool,
+
+    /// Promote dimers (`C2`, `D1`) into target states alongside trimers/tetramers (`C3`, `D2`, `C4`).
+    #[arg(long)]
+    include_dimers: bool,
+
+    /// Comma-separated target oligomer states override (e.g. `C2,D1,C3,D2,C4`).
+    #[arg(long)]
+    target_states: Option<String>,
 
     #[arg(long)]
     plot: bool,
@@ -2667,6 +2691,8 @@ struct ExportedCandidate {
     score_primary: f64,
     hand_gap: f64,
     selectivity_gap: f64,
+    runner_up_state: String,
+    state_selectivity_gap: f64,
     dg_insert: f64,
     pore_diameter_a: f64,
     hydro_sasa_per_chain: f64,
@@ -2746,14 +2772,14 @@ fn export_top_candidates(
     let csv_path = out_dir.join(format!("top{target_n}_candidates.csv"));
     let fasta_path = out_dir.join(format!("top{target_n}_order.fasta"));
     let mut csv_buf = String::from(
-        "rank,goal,subclass,sequence_with_caps,sequence_core,best_state,num_chains,target_energy_or_dg_assoc,handedness_gap,selectivity_gap,dg_insert,pore_diameter_a,hydro_sasa_per_chain,passed_gates\n",
+        "rank,goal,subclass,sequence_with_caps,sequence_core,best_state,num_chains,target_energy_or_dg_assoc,handedness_gap,selectivity_gap,dg_insert,pore_diameter_a,hydro_sasa_per_chain,passed_gates,runner_up_state,state_selectivity_gap\n",
     );
     let mut fasta_buf = String::new();
 
     for (idx, c) in selected.iter().enumerate() {
         let rank = idx + 1;
         csv_buf.push_str(&format!(
-            "{},{},{},{},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.2},{}\n",
+            "{},{},{},{},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.2},{},{},{:.4}\n",
             rank,
             c.goal,
             c.subclass,
@@ -2768,6 +2794,8 @@ fn export_top_candidates(
             c.pore_diameter_a,
             c.hydro_sasa_per_chain,
             c.passed_gates,
+            c.runner_up_state,
+            c.state_selectivity_gap,
         ));
         fasta_buf.push_str(&format!(
             ">cand_{rank:03}|{goal}|{sub}|{st}|sel={sel:+.2}|score={sc:.2}\n{core}\n",
@@ -2890,6 +2918,8 @@ fn aggregate_water_de_records(
             score_primary: best_tgt_score,
             hand_gap: 0.0,
             selectivity_gap: sel,
+            runner_up_state: String::new(),
+            state_selectivity_gap: 0.0,
             dg_insert: 0.0,
             pore_diameter_a: if best_tgt_pore.is_finite() { best_tgt_pore } else { 0.0 },
             hydro_sasa_per_chain: best_tgt_sasa,
@@ -2956,6 +2986,8 @@ fn aggregate_membrane_de_records(
             score_primary: tgt.de_assoc_per_chain,
             hand_gap: 0.0,
             selectivity_gap: sel,
+            runner_up_state: String::new(),
+            state_selectivity_gap: 0.0,
             dg_insert: tgt.dg_insertion_est,
             pore_diameter_a: tgt.min_pore_diameter_a,
             hydro_sasa_per_chain: tgt.buried_interface_sasa_per_chain,
@@ -2967,7 +2999,10 @@ fn aggregate_membrane_de_records(
     out
 }
 
-fn aggregate_triad_de_records(evals: Vec<TriadOligomerEval>) -> Vec<ExportedCandidate> {
+fn aggregate_triad_de_records(
+    evals: Vec<TriadOligomerEval>,
+    goal_slug: &str,
+) -> Vec<ExportedCandidate> {
     let mut dedup: HashMap<(String, String), TriadOligomerEval> = HashMap::new();
     for ev in evals {
         dedup.insert((ev.sequence_with_caps.clone(), ev.state_label.clone()), ev);
@@ -2994,14 +3029,26 @@ fn aggregate_triad_de_records(evals: Vec<TriadOligomerEval>) -> Vec<ExportedCand
         let Some(tgt) = best_tgt else {
             continue;
         };
+        let runner_up = list
+            .iter()
+            .filter(|ev| ev.state_label != tgt.state_label)
+            .min_by(|a, b| a.de_assoc_per_chain.total_cmp(&b.de_assoc_per_chain));
         let sel = if best_comp.is_finite() {
             best_comp - tgt.de_assoc_per_chain
         } else {
             0.0
         };
-        let passed = sel > 0.0 && tgt.min_interchain_ca_dist <= 10.0;
+        let (runner_up_state, state_selectivity_gap) = match runner_up {
+            Some(ru) if ru.de_assoc_per_chain.is_finite() => (
+                ru.state_label.clone(),
+                ru.de_assoc_per_chain - tgt.de_assoc_per_chain,
+            ),
+            _ => ("none".to_string(), 0.0),
+        };
+        let passed =
+            sel > 0.0 && tgt.de_assoc_per_chain < 0.0 && tgt.min_interchain_ca_dist <= 10.0;
         out.push(ExportedCandidate {
-            goal: "water_trimer_tetramer".to_string(),
+            goal: goal_slug.to_string(),
             subclass: format!(
                 "{}:{}:{}",
                 tgt.schedule.label(),
@@ -3013,8 +3060,10 @@ fn aggregate_triad_de_records(evals: Vec<TriadOligomerEval>) -> Vec<ExportedCand
             best_state: tgt.state_label.clone(),
             num_chains: tgt.num_chains,
             score_primary: tgt.de_assoc_per_chain,
-            hand_gap: 0.0,
+            hand_gap: tgt.e_3d_hand_gap,
             selectivity_gap: sel,
+            runner_up_state,
+            state_selectivity_gap,
             dg_insert: 0.0,
             pore_diameter_a: 0.0,
             hydro_sasa_per_chain: tgt.buried_sc_hydro_sasa_per_chain,
@@ -3046,6 +3095,8 @@ fn monomer_cands_to_exported(cands: Vec<DesignCandidate>) -> Vec<ExportedCandida
                 score_primary: c.e_3d_target,
                 hand_gap: c.e_3d_hand_gap,
                 selectivity_gap: sel,
+                runner_up_state: String::new(),
+                state_selectivity_gap: 0.0,
                 dg_insert: 0.0,
                 pore_diameter_a: 0.0,
                 hydro_sasa_per_chain: c.dimer_max_buried_hydro_sasa.unwrap_or(0.0),
@@ -3057,18 +3108,59 @@ fn monomer_cands_to_exported(cands: Vec<DesignCandidate>) -> Vec<ExportedCandida
         .collect()
 }
 
+fn resolve_campaign_exclusions(args: &CampaignArgs) -> Result<Vec<CanonicalResidue>, Box<dyn std::error::Error>> {
+    let mut set: std::collections::HashSet<CanonicalResidue> = std::collections::HashSet::new();
+    if args.synthesis_friendly {
+        set.extend(synthesis_friendly_exclusions());
+    }
+    if args.exclude_arg {
+        set.insert(CanonicalResidue::Arg);
+    }
+    if let Some(raw) = &args.exclude_aa {
+        set.extend(parse_probe_residues(raw)?);
+    }
+    let mut out: Vec<CanonicalResidue> = set.into_iter().collect();
+    out.sort_by_key(|aa| aa.case_char(Chirality::L));
+    Ok(out)
+}
+
+fn resolve_triad_target_states(
+    args: &CampaignArgs,
+) -> Result<Vec<OligomerState>, Box<dyn std::error::Error>> {
+    if let Some(raw) = &args.target_states {
+        let mut out = Vec::new();
+        for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(OligomerState::parse(tok)?);
+        }
+        return Ok(out);
+    }
+    if matches!(args.goal, CliCampaignGoal::WaterDimerTrimerTetramer) || args.include_dimers {
+        Ok(default_dimer_trimer_tetramer_targets())
+    } else {
+        Ok(default_trimer_tetramer_targets())
+    }
+}
+
 fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
     let target_params = resolve_target_helix_params(args.config.as_ref(), args.preset)?;
+    let excluded_residues = resolve_campaign_exclusions(&args)?;
+    let exclude_arg = excluded_residues.contains(&CanonicalResidue::Arg);
+    let triad_target_states = resolve_triad_target_states(&args)?;
+
     let effective_repeat_mode = args.repeat_mode.unwrap_or(match args.goal {
-        CliCampaignGoal::WaterTrimerTetramer => CliRepeatMode::Both,
+        CliCampaignGoal::WaterTrimerTetramer | CliCampaignGoal::WaterDimerTrimerTetramer => {
+            CliRepeatMode::Both
+        }
         _ => CliRepeatMode::Free,
     });
     let default_len = match args.goal {
         CliCampaignGoal::Monomer | CliCampaignGoal::WaterOligomer => 30,
-        CliCampaignGoal::WaterTrimerTetramer => match effective_repeat_mode {
-            CliRepeatMode::Repeat6766 => 25,
-            _ => 24,
-        },
+        CliCampaignGoal::WaterTrimerTetramer | CliCampaignGoal::WaterDimerTrimerTetramer => {
+            match effective_repeat_mode {
+                CliRepeatMode::Repeat6766 => 25,
+                _ => 24,
+            }
+        }
         CliCampaignGoal::MembraneOligomer => 42,
     };
     let length = args.length.unwrap_or(default_len);
@@ -3079,6 +3171,16 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| args.out_dir.join("checkpoints"));
     let store = CheckpointStore::open(&ckpt_dir)?;
     let ff = load_active_ff(args.ff, args.force_field.as_deref())?;
+    let excluded_codes: Vec<String> = excluded_residues
+        .iter()
+        .map(|aa| aa.case_char(Chirality::L).to_string())
+        .collect();
+    let target_state_labels: Vec<String> = match args.goal {
+        CliCampaignGoal::WaterTrimerTetramer | CliCampaignGoal::WaterDimerTrimerTetramer => {
+            triad_target_states.iter().map(|s| s.label.clone()).collect()
+        }
+        _ => Vec::new(),
+    };
     let manifest = CampaignManifest::new(
         args.goal.slug(),
         args.seed,
@@ -3087,7 +3189,9 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
         shard_spec,
     )
     .with_force_field(ff.name())
-    .with_repeat_mode(effective_repeat_mode.label());
+    .with_repeat_mode(effective_repeat_mode.label())
+    .with_excluded_residues(excluded_codes)
+    .with_target_states(target_state_labels);
     store.write_manifest(&manifest)?;
     fs::create_dir_all(&args.out_dir)?;
     fs::write(
@@ -3121,6 +3225,10 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
             let cfg = DesignConfig {
                 length,
                 target_params,
+                constraints: DesignConstraints {
+                    allow_arg: !exclude_arg,
+                    ..DesignConstraints::default()
+                },
                 sa_restarts: args.sa_restarts.unwrap_or(40),
                 sa_steps: args.sa_steps.unwrap_or(4000),
                 top_k_3d: args.coarse_pool.unwrap_or(80),
@@ -3154,6 +3262,7 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
                 role_mode: AbcdefRoleMode::Both,
                 min_target_chains: 5,
                 max_target_chains: 7,
+                exclude_arg,
                 sa_restarts: args.sa_restarts.unwrap_or(30),
                 sa_steps: args.sa_steps.unwrap_or(2500),
                 dimer_pool_size: args.coarse_pool.unwrap_or(60),
@@ -3185,6 +3294,7 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
                 target_params,
                 target_min_n: 5,
                 target_max_n: 7,
+                exclude_arg,
                 sa_restarts_per_class: args.sa_restarts.unwrap_or(20),
                 sa_steps: args.sa_steps.unwrap_or(2500),
                 coarse_pool_size: args.coarse_pool.unwrap_or(40),
@@ -3205,11 +3315,11 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
             fs::write(args.out_dir.join("water_lumen_screen.csv"), lum_rep.hexamer_csv())?;
             aggregate_water_de_records(abc_rep.de_evaluations, lum_rep.de_evaluations, 5, 7)
         }
-        CliCampaignGoal::WaterTrimerTetramer => {
+        CliCampaignGoal::WaterTrimerTetramer | CliCampaignGoal::WaterDimerTrimerTetramer => {
             let schedules: Vec<RepeatSchedule> = match effective_repeat_mode {
                 CliRepeatMode::Free => {
                     return Err(
-                        "water-trimer-tetramer requires --repeat-mode 6x4, 6766, or both".into(),
+                        "water-trimer-tetramer / water-dimer-trimer-tetramer requires --repeat-mode 6x4, 6766, or both".into(),
                     );
                 }
                 CliRepeatMode::Repeat6x4 => vec![RepeatSchedule::Repeat6x4],
@@ -3223,6 +3333,9 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
                 let triad_cfg = TriadWorkflowConfig {
                     schedule,
                     target_params: target_params.clone(),
+                    exclude_arg,
+                    excluded_residues: excluded_residues.clone(),
+                    target_states: triad_target_states.clone(),
                     sa_restarts_per_class: args.sa_restarts.unwrap_or(16),
                     sa_steps: args.sa_steps.unwrap_or(2500),
                     coarse_pool_size: args.coarse_pool.unwrap_or(80),
@@ -3256,7 +3369,7 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 all_evals.extend(rep.de_evaluations);
             }
-            aggregate_triad_de_records(all_evals)
+            aggregate_triad_de_records(all_evals, args.goal.slug())
         }
         CliCampaignGoal::MembraneOligomer => {
             let mem_cfg = MembraneWorkflowConfig {
@@ -3333,7 +3446,7 @@ fn run_merge_shards(args: MergeShardsArgs) -> Result<(), Box<dyn std::error::Err
                 .collect();
             aggregate_water_de_records(abc, lum, 5, 7)
         }
-        CliCampaignGoal::WaterTrimerTetramer => {
+        CliCampaignGoal::WaterTrimerTetramer | CliCampaignGoal::WaterDimerTrimerTetramer => {
             let recs: Vec<TriadDeCheckpointRecord> =
                 store.read_jsonl_prefix("stage3b_triad")?;
             let evals: Vec<TriadOligomerEval> = recs
@@ -3343,7 +3456,7 @@ fn run_merge_shards(args: MergeShardsArgs) -> Result<(), Box<dyn std::error::Err
                     r.eval
                 })
                 .collect();
-            aggregate_triad_de_records(evals)
+            aggregate_triad_de_records(evals, args.goal.slug())
         }
         CliCampaignGoal::MembraneOligomer => {
             let recs: Vec<MembraneDeCheckpointRecord> =

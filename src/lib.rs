@@ -96,6 +96,8 @@ pub use sidechain::{
 };
 pub use triad::{
     TriadCenterClass, TriadDeCheckpointRecord, TriadFlankMode, TriadLayout, TriadMonomerCandidate,
-    TriadOligomerEval, TriadWorkflowConfig, TriadWorkflowReport, default_triad_states,
-    design_repeat_triad_oligomers, is_trimer_tetramer_target,
+    TriadOligomerEval, TriadWorkflowConfig, TriadWorkflowReport,
+    default_dimer_trimer_tetramer_targets, default_triad_states, default_trimer_tetramer_targets,
+    design_repeat_triad_oligomers, is_dimer_trimer_tetramer_target, is_trimer_tetramer_target,
+    synthesis_friendly_exclusions,
 };

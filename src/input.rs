@@ -37,7 +37,7 @@ impl Handedness {
 }
 
 /// Canonical 20 amino acid types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CanonicalResidue {
     Ala,
     Arg,

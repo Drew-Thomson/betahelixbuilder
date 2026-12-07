@@ -60,6 +60,10 @@ pub struct CampaignManifest {
     pub force_field: String,
     #[serde(default)]
     pub repeat_mode: String,
+    #[serde(default)]
+    pub excluded_residues: Vec<String>,
+    #[serde(default)]
+    pub target_states: Vec<String>,
     pub version: String,
     pub timestamp_unix: u64,
 }
@@ -86,6 +90,8 @@ impl CampaignManifest {
             num_shards,
             force_field: String::new(),
             repeat_mode: String::new(),
+            excluded_residues: Vec::new(),
+            target_states: Vec::new(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             timestamp_unix: now,
         }
@@ -100,6 +106,18 @@ impl CampaignManifest {
     /// Stamps the manifest with the active repeat schedule mode.
     pub fn with_repeat_mode(mut self, repeat_mode: impl Into<String>) -> Self {
         self.repeat_mode = repeat_mode.into();
+        self
+    }
+
+    /// Stamps the manifest with hard-excluded amino acid codes.
+    pub fn with_excluded_residues(mut self, excluded: Vec<String>) -> Self {
+        self.excluded_residues = excluded;
+        self
+    }
+
+    /// Stamps the manifest with target oligomer state labels.
+    pub fn with_target_states(mut self, targets: Vec<String>) -> Self {
+        self.target_states = targets;
         self
     }
 }
