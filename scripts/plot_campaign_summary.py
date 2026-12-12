@@ -77,7 +77,14 @@ def plot_campaign_summary(csv_paths: List[Path], output_png: Path) -> None:
     ax0 = axes[0]
     for g, col in zip(goals, palette):
         sub = df[df["goal"].astype(str) == g]
-        x = pd.to_numeric(sub["target_energy_or_dg_assoc"], errors="coerce").to_numpy()
+        # `stability_score` replaced `target_energy_or_dg_assoc`; accept either so that
+        # campaign directories written before the rename still plot.
+        score_col = (
+            "stability_score"
+            if "stability_score" in sub.columns
+            else "target_energy_or_dg_assoc"
+        )
+        x = pd.to_numeric(sub[score_col], errors="coerce").to_numpy()
         y = pd.to_numeric(sub["selectivity_gap"], errors="coerce").to_numpy()
         mask = np.isfinite(x) & np.isfinite(y)
         if np.any(mask):
@@ -92,7 +99,9 @@ def plot_campaign_summary(csv_paths: List[Path], output_png: Path) -> None:
                 label=f"{g} (n={int(np.sum(mask))})",
             )
     ax0.set_title("Stability vs. Specificity Selectivity")
-    ax0.set_xlabel(r"Target Score ($E_{\mathrm{3D}}$ or $\Delta G_{\mathrm{assoc}}$, kcal/mol)")
+    ax0.set_xlabel(
+        r"Stability score (kcal/mol per side-chain heavy atom; lower is better)"
+    )
     ax0.set_ylabel("Specificity / Anti-Decoy Gap (kcal/mol)")
     ax0.legend(loc="best", frameon=True)
     ax0.grid(alpha=0.25)
