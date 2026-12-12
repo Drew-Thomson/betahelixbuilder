@@ -95,9 +95,10 @@ pub use sidechain::{
     reattach_caps_and_oxt, resolve_daspr_available, resolve_daspr_binary, resolve_scratch_dir,
 };
 pub use triad::{
-    TriadCenterClass, TriadDeCheckpointRecord, TriadFlankMode, TriadLayout, TriadMonomerCandidate,
-    TriadOligomerEval, TriadWorkflowConfig, TriadWorkflowReport,
+    StabilityWeights, TriadCenterClass, TriadDeCheckpointRecord, TriadFlankMode, TriadLayout,
+    TriadMonomerCandidate, TriadOligomerEval, TriadWorkflowConfig, TriadWorkflowReport, count_trp,
     default_dimer_trimer_tetramer_targets, default_triad_states, default_trimer_tetramer_targets,
-    design_repeat_triad_oligomers, is_dimer_trimer_tetramer_target, is_trimer_tetramer_target,
-    synthesis_friendly_exclusions,
+    default_trp_unit_loads, design_repeat_triad_oligomers, is_dimer_trimer_tetramer_target,
+    is_trimer_tetramer_target, sequence_sc_heavy_atoms, synthesis_friendly_exclusions,
+    triad_class_key, triad_stability_score, triad_subclass_key, trp_unit_pattern,
 };

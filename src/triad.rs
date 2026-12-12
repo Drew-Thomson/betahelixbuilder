@@ -66,6 +66,9 @@ const CENTER_AROMATIC: [CanonicalResidue; 3] = [
     CanonicalResidue::Trp,
 ];
 
+/// Trp-locked center pool for the dedicated tryptophan center class.
+const CENTER_TRP: [CanonicalResidue; 1] = [CanonicalResidue::Trp];
+
 const UNCHARGED_EXT: [CanonicalResidue; 6] = [
     CanonicalResidue::Gln,
     CanonicalResidue::Asn,
@@ -85,6 +88,8 @@ pub enum TriadCenterClass {
     Aliphatic,
     /// Aromatic center (`F/Y/W`).
     Aromatic,
+    /// Tryptophan-locked center (`W`), for maximal interface burial and a near-UV CD reporter.
+    Trp,
 }
 
 impl TriadCenterClass {
@@ -93,13 +98,20 @@ impl TriadCenterClass {
         match self {
             Self::Aliphatic => "aliphatic",
             Self::Aromatic => "aromatic",
+            Self::Trp => "trp",
         }
+    }
+
+    /// Returns `true` when this class locks the center slot to tryptophan.
+    pub fn is_trp(self) -> bool {
+        matches!(self, Self::Trp)
     }
 
     fn allowed_center_residues(self) -> &'static [CanonicalResidue] {
         match self {
             Self::Aliphatic => &CENTER_ALIPHATIC,
             Self::Aromatic => &CENTER_AROMATIC,
+            Self::Trp => &CENTER_TRP,
         }
     }
 }
@@ -255,6 +267,133 @@ pub fn synthesis_friendly_exclusions() -> Vec<CanonicalResidue> {
     ]
 }
 
+/// Maps a tryptophan load (`1..=4`) onto a fixed sub-period pattern of repeat units.
+///
+/// The pattern is deterministic rather than searched, so the peptide stays as repetitive as the
+/// load allows: load `4` has period `1`, load `2` has period `2`, and load `1` places the single
+/// `Trp` in an interior unit to avoid terminal fraying.
+///
+/// Returns `None` for a load outside `1..=4`.
+pub fn trp_unit_pattern(load: usize) -> Option<[bool; 4]> {
+    match load {
+        1 => Some([false, true, false, false]),
+        2 => Some([true, false, true, false]),
+        3 => Some([true, true, false, true]),
+        4 => Some([true, true, true, true]),
+        _ => None,
+    }
+}
+
+/// Default tryptophan loads scanned for the [`TriadCenterClass::Trp`] class.
+pub fn default_trp_unit_loads() -> Vec<usize> {
+    vec![1, 2, 4]
+}
+
+
+/// Weights for the size-normalised [`triad_stability_score`] composite ranking objective.
+///
+/// All terms are expressed per side-chain heavy atom so that bulky residues (notably `Trp`)
+/// cannot win on raw atom count alone. Defaults were calibrated against the observed
+/// `water_trimer_tetramer` screen distributions so each term contributes a comparable share
+/// of the total spread.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StabilityWeights {
+    /// Weight on normalised inter-chain energy (default `0.5`).
+    pub interface: f64,
+    /// Weight on the dimensionless buried side-chain hydrophobic fraction (default `1.0`).
+    pub pack: f64,
+    /// Weight on the normalised selectivity gap (default `0.35`).
+    pub selectivity: f64,
+}
+
+impl Default for StabilityWeights {
+    fn default() -> Self {
+        Self {
+            interface: 0.5,
+            pack: 1.0,
+            selectivity: 0.35,
+        }
+    }
+}
+
+/// Size-normalised composite stability objective; **lower is better**.
+///
+/// ```text
+/// stability = dE_assoc/atom
+///           + w_iface * E_inter/atom
+///           - w_pack  * buried_sc_hydro_fraction
+///           - w_sel   * selectivity_gap/atom
+/// ```
+///
+/// Dividing both energy terms by the per-chain side-chain heavy-atom count converts them from
+/// extensive quantities into packing *quality*, which is what distinguishes a genuinely
+/// complementary interface from a merely large one. `selectivity_gap` is a difference between
+/// states of the same sequence, so it is normalised by the same divisor to keep units consistent.
+///
+/// Returns `f64::INFINITY` when `sc_heavy_atoms_per_chain` is non-positive, so that a
+/// degenerate (all-glycine or unpacked) candidate sorts last rather than producing a NaN.
+pub fn triad_stability_score(
+    de_assoc_per_chain: f64,
+    e_inter_per_chain: f64,
+    buried_sc_hydro_fraction: f64,
+    selectivity_gap: f64,
+    sc_heavy_atoms_per_chain: f64,
+    w: &StabilityWeights,
+) -> f64 {
+    if !sc_heavy_atoms_per_chain.is_finite() || sc_heavy_atoms_per_chain <= 0.0 {
+        return f64::INFINITY;
+    }
+    let inv = 1.0 / sc_heavy_atoms_per_chain;
+    let score = de_assoc_per_chain * inv + w.interface * e_inter_per_chain * inv
+        - w.pack * buried_sc_hydro_fraction
+        - w.selectivity * selectivity_gap * inv;
+    if score.is_finite() { score } else { f64::INFINITY }
+}
+
+/// Sums side-chain heavy atoms over a residue-index vector (indices into `CHEM_GROUP_ORDER`).
+///
+/// This sequence-derived count is the normaliser used for *ranking*, because it is available at
+/// every stage and does not vary with packing success. The structurally observed count is still
+/// reported per evaluation as a cross-check.
+pub fn sequence_sc_heavy_atoms(indices: &[usize]) -> f64 {
+    indices
+        .iter()
+        .filter_map(|&i| crate::probe::CHEM_GROUP_ORDER.get(i))
+        .map(|r| r.sidechain_heavy_atom_count() as f64)
+        .sum()
+}
+
+/// Counts tryptophan residues in a capped or uncapped one-letter sequence (L and D alike).
+pub fn count_trp(sequence: &str) -> usize {
+    sequence
+        .trim_start_matches("Ac-")
+        .trim_end_matches("-NH2")
+        .chars()
+        .filter(|c| c.eq_ignore_ascii_case(&'w'))
+        .count()
+}
+
+/// Stratification key for a center class at a given load (`trp:w2`, `aliphatic`, ...).
+///
+/// Loads are only distinguished for the `Trp` class; the controls always run a full 4-unit
+/// repeat, so appending `:w4` to them would only churn existing labels.
+pub fn triad_subclass_key(center_class: TriadCenterClass, center_load: usize) -> String {
+    if center_class.is_trp() {
+        format!("{}:w{}", center_class.label(), center_load)
+    } else {
+        center_class.label().to_string()
+    }
+}
+
+/// Stratification key combining [`triad_subclass_key`] with the locked interface motif.
+pub fn triad_class_key(
+    center_class: TriadCenterClass,
+    center_load: usize,
+    motif: &str,
+) -> String {
+    format!("{}:{}", triad_subclass_key(center_class, center_load), motif)
+}
+
 /// Configuration for the repetitive 3-residue triad trimer/tetramer design workflow.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -271,6 +410,14 @@ pub struct TriadWorkflowConfig {
     pub excluded_residues: Vec<CanonicalResidue>,
     /// Target oligomer states favored over non-target competitors in `config.states`.
     pub target_states: Vec<OligomerState>,
+    /// Tryptophan loads (`1..=4` repeat units) scanned for [`TriadCenterClass::Trp`].
+    pub trp_unit_loads: Vec<usize>,
+    /// Weight on normalised inter-chain energy `e_inter_per_sc_atom` in `stability_score`.
+    pub interface_weight: f64,
+    /// Weight on the dimensionless buried side-chain hydrophobic fraction in `stability_score`.
+    pub pack_weight: f64,
+    /// Weight on the normalised target-vs-competitor selectivity gap in `stability_score`.
+    pub selectivity_weight: f64,
     /// Stage-1 SA preference bonus per `A/S/T` outer residue (`0.0` for `V`).
     pub small_outer_bonus: f64,
     pub monomer_specificity_weight: f64,
@@ -301,23 +448,31 @@ impl Default for TriadWorkflowConfig {
             n_cap: NCap::Acetyl,
             c_cap: CCap::Amide,
             target_params: HelixParams::beta_6_3(),
-            center_classes: vec![TriadCenterClass::Aliphatic, TriadCenterClass::Aromatic],
+            center_classes: vec![
+                TriadCenterClass::Aliphatic,
+                TriadCenterClass::Aromatic,
+                TriadCenterClass::Trp,
+            ],
             flank_modes: vec![TriadFlankMode::ParallelBias, TriadFlankMode::MixedFlank],
             exclude_arg: false,
             excluded_residues: Vec::new(),
             target_states: default_trimer_tetramer_targets(),
+            trp_unit_loads: default_trp_unit_loads(),
+            interface_weight: 0.5,
+            pack_weight: 1.0,
+            selectivity_weight: 0.35,
             small_outer_bonus: 0.75,
             monomer_specificity_weight: 0.45,
             flank_charge_weight: 1.2,
             min_monomer_hand_gap: 5.0,
-            sa_restarts_per_class: 16,
-            sa_steps: 2500,
-            coarse_pool_size: 80,
+            sa_restarts_per_class: 24,
+            sa_steps: 4000,
+            coarse_pool_size: 100,
             top_de: 60,
             states: default_triad_states(),
-            de_pop_size: 16,
-            de_generations: 12,
-            early_stop_patience: Some(4),
+            de_pop_size: 24,
+            de_generations: 20,
+            early_stop_patience: Some(6),
             max_seq_identity: 0.85,
             tail_drop_tol_per_chain: 0.25,
             last_drop_tol_per_chain: 0.05,
@@ -358,6 +513,12 @@ pub struct TriadMonomerCandidate {
     pub schedule: RepeatSchedule,
     pub center_class: TriadCenterClass,
     pub flank_mode: TriadFlankMode,
+    /// Number of repeat units carrying `Trp` at the center slot (`0` for non-`Trp` classes).
+    #[serde(default)]
+    pub trp_load: usize,
+    /// Total tryptophan count per chain (the near-UV CD reporter load).
+    #[serde(default)]
+    pub trp_count: usize,
     /// Locked 3-residue core motif per repeat unit (`{outer_left}{center}{outer_right}`, e.g. `ALS`).
     pub triad_motif: String,
     pub left_flank_codes: String,
@@ -391,6 +552,12 @@ pub struct TriadOligomerEval {
     pub schedule: RepeatSchedule,
     pub center_class: TriadCenterClass,
     pub flank_mode: TriadFlankMode,
+    /// Number of repeat units carrying `Trp` at the center slot (`0` for non-`Trp` classes).
+    #[serde(default)]
+    pub trp_load: usize,
+    /// Total tryptophan count per chain (the near-UV CD reporter load).
+    #[serde(default)]
+    pub trp_count: usize,
     pub triad_motif: String,
     pub state_label: String,
     pub num_chains: usize,
@@ -410,6 +577,15 @@ pub struct TriadOligomerEval {
     pub e_per_chain: f64,
     pub de_assoc_per_chain: f64,
     pub e_inter_per_chain: f64,
+    /// Mean side-chain heavy atoms per chain, the size normaliser for the energy terms.
+    #[serde(default)]
+    pub sc_heavy_atoms_per_chain: f64,
+    /// `de_assoc_per_chain / sc_heavy_atoms_per_chain` (kcal/mol per side-chain heavy atom).
+    #[serde(default)]
+    pub de_assoc_per_sc_atom: f64,
+    /// `e_inter_per_chain / sc_heavy_atoms_per_chain` (kcal/mol per side-chain heavy atom).
+    #[serde(default)]
+    pub e_inter_per_sc_atom: f64,
     pub still_minimizing: bool,
     pub tail_drop_per_chain: f64,
     pub last_gen_drop_per_chain: f64,
@@ -479,17 +655,19 @@ impl TriadWorkflowReport {
     /// Exports monomer screening table (`water_triad_{sched}_monomers.csv`).
     pub fn monomer_csv(&self) -> String {
         let mut out = String::from(
-            "candidate_id,sequence_with_caps,sequence_core,schedule,center_class,flank_mode,triad_motif,left_flank_codes,right_flank_codes,net_charge,aligned_phi_deg,surr_target_dE,surr_hand_gap,e_3d_right,e_3d_left_decoy,e_3d_hand_gap,passed_hand_gate,promoted_to_de,coarse_target_de_assoc,coarse_selectivity_gap,best_target_state,target_assoc_per_chain,best_competitor_state,competitor_assoc_per_chain,selectivity_gap,runner_up_state,runner_up_assoc_per_chain,state_selectivity_gap\n",
+            "candidate_id,sequence_with_caps,sequence_core,schedule,center_class,flank_mode,trp_load,trp_count,triad_motif,left_flank_codes,right_flank_codes,net_charge,aligned_phi_deg,surr_target_dE,surr_hand_gap,e_3d_right,e_3d_left_decoy,e_3d_hand_gap,passed_hand_gate,promoted_to_de,coarse_target_de_assoc,coarse_selectivity_gap,best_target_state,target_assoc_per_chain,best_competitor_state,competitor_assoc_per_chain,selectivity_gap,runner_up_state,runner_up_assoc_per_chain,state_selectivity_gap\n",
         );
         for m in &self.monomers {
             out.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{:.3},{:.4},{:.4},{:.6},{:.6},{:.6},{},{},{:.6},{:.6},{},{:.6},{},{:.6},{:.6},{},{:.6},{:.6}\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{:.3},{:.4},{:.4},{:.6},{:.6},{:.6},{},{},{:.6},{:.6},{},{:.6},{},{:.6},{:.6},{},{:.6},{:.6}\n",
                 m.candidate_id,
                 m.sequence_with_caps,
                 m.sequence_core,
                 m.schedule.label(),
                 m.center_class.label(),
                 m.flank_mode.label(),
+                m.trp_load,
+                m.trp_count,
                 m.triad_motif,
                 m.left_flank_codes,
                 m.right_flank_codes,
@@ -520,16 +698,18 @@ impl TriadWorkflowReport {
     /// Exports full Stage-3B DE evaluations (`water_triad_{sched}_screen.csv`).
     pub fn oligomer_csv(&self) -> String {
         let mut out = String::from(
-            "candidate_id,sequence_with_caps,schedule,center_class,flank_mode,triad_motif,state,num_chains,is_parallel,is_target_state,coarse_best_radius,coarse_best_pitch,opt_radius,opt_pitch,opt_phi_c_alpha_deg,opt_z_offset,min_interchain_ca_dist,buried_total_sasa_per_chain,buried_sc_hydro_sasa_per_chain,buried_sc_hydro_fraction,e_bundle_internal,e_per_chain,de_assoc_per_chain,e_inter_per_chain,still_minimizing,tail_drop_per_chain,last_gen_drop_per_chain,final_pop_std_per_chain,boundary_hits\n",
+            "candidate_id,sequence_with_caps,schedule,center_class,flank_mode,trp_load,trp_count,triad_motif,state,num_chains,is_parallel,is_target_state,coarse_best_radius,coarse_best_pitch,opt_radius,opt_pitch,opt_phi_c_alpha_deg,opt_z_offset,min_interchain_ca_dist,buried_total_sasa_per_chain,buried_sc_hydro_sasa_per_chain,buried_sc_hydro_fraction,e_bundle_internal,e_per_chain,de_assoc_per_chain,e_inter_per_chain,sc_heavy_atoms_per_chain,de_assoc_per_sc_atom,e_inter_per_sc_atom,still_minimizing,tail_drop_per_chain,last_gen_drop_per_chain,final_pop_std_per_chain,boundary_hits\n",
         );
         for e in &self.de_evaluations {
             out.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{:.4},{:.2},{:.4},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{:.4},{:.6},{:.6},{:.6},{:.6},{},{:.6},{:.6},{:.6},{}\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{:.4},{:.2},{:.4},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{:.4},{:.6},{:.6},{:.6},{:.6},{:.2},{:.6},{:.6},{},{:.6},{:.6},{:.6},{}\n",
                 e.candidate_id,
                 e.sequence_with_caps,
                 e.schedule.label(),
                 e.center_class.label(),
                 e.flank_mode.label(),
+                e.trp_load,
+                e.trp_count,
                 e.triad_motif,
                 e.state_label,
                 e.num_chains,
@@ -549,6 +729,9 @@ impl TriadWorkflowReport {
                 e.e_per_chain,
                 e.de_assoc_per_chain,
                 e.e_inter_per_chain,
+                e.sc_heavy_atoms_per_chain,
+                e.de_assoc_per_sc_atom,
+                e.e_inter_per_sc_atom,
                 e.still_minimizing,
                 e.tail_drop_per_chain,
                 e.last_gen_drop_per_chain,
@@ -564,6 +747,7 @@ struct TriadResiduePools {
     small_outer: Vec<CanonicalResidue>,
     center_aliphatic: Vec<CanonicalResidue>,
     center_aromatic: Vec<CanonicalResidue>,
+    center_trp: Vec<CanonicalResidue>,
     uncharged_ext: Vec<CanonicalResidue>,
     pos_choices: Vec<CanonicalResidue>,
     neg_choices: Vec<CanonicalResidue>,
@@ -584,6 +768,7 @@ impl TriadResiduePools {
             small_outer: filter_slice(&SMALL_OUTER),
             center_aliphatic: filter_slice(TriadCenterClass::Aliphatic.allowed_center_residues()),
             center_aromatic: filter_slice(TriadCenterClass::Aromatic.allowed_center_residues()),
+            center_trp: filter_slice(TriadCenterClass::Trp.allowed_center_residues()),
             uncharged_ext: filter_slice(&UNCHARGED_EXT),
             pos_choices: filter_slice(&[CanonicalResidue::Lys, CanonicalResidue::Arg]),
             neg_choices: filter_slice(&NEG_CHARGED),
@@ -595,6 +780,7 @@ impl TriadResiduePools {
         match class {
             TriadCenterClass::Aliphatic => &self.center_aliphatic,
             TriadCenterClass::Aromatic => &self.center_aromatic,
+            TriadCenterClass::Trp => &self.center_trp,
         }
     }
 }
@@ -639,6 +825,30 @@ fn validate_config(config: &TriadWorkflowConfig) -> Result<(), OligomerError> {
                 .to_string(),
         ));
     }
+    if config.center_classes.iter().any(|c| c.is_trp()) {
+        if config.trp_unit_loads.is_empty() {
+            return Err(OligomerError::InvalidConfig(
+                "trp_unit_loads must be non-empty when the 'trp' center class is enabled"
+                    .to_string(),
+            ));
+        }
+        for &load in &config.trp_unit_loads {
+            if trp_unit_pattern(load).is_none() {
+                return Err(OligomerError::InvalidConfig(format!(
+                    "trp load must be in 1..=4, got {load}"
+                )));
+            }
+        }
+        // A partial load needs a filler residue for the non-Trp units; without the aliphatic
+        // pool those jobs would silently produce nothing.
+        if config.trp_unit_loads.iter().any(|&l| l < 4) && pools.center_aliphatic.is_empty() {
+            return Err(OligomerError::InvalidConfig(
+                "partial trp loads require a non-empty aliphatic center pool for the filler \
+                 residue; relax excluded_residues or use trp load 4 only"
+                    .to_string(),
+            ));
+        }
+    }
     for &cc in &config.center_classes {
         if pools.center_choices(cc).is_empty() {
             return Err(OligomerError::InvalidConfig(format!(
@@ -673,6 +883,12 @@ fn validate_config(config: &TriadWorkflowConfig) -> Result<(), OligomerError> {
 struct TriadChromosome {
     outer_left: CanonicalResidue,
     center: CanonicalResidue,
+    /// Center residue used in repeat units *not* selected by `trp_units`; shared by all of them,
+    /// so the non-`Trp` units stay identical to one another and the peptide stays repetitive.
+    center_alt: CanonicalResidue,
+    /// Repeat units that carry `center`; the rest carry `center_alt`. All-`true` for the
+    /// `aliphatic`/`aromatic` classes, which keep the original fully-repeating behaviour.
+    center_units: [bool; 4],
     outer_right: CanonicalResidue,
     base_left: CanonicalResidue,
     base_right: CanonicalResidue,
@@ -685,12 +901,24 @@ struct TriadChromosome {
 
 impl TriadChromosome {
     fn motif_code(&self) -> String {
-        format!(
+        let base = format!(
             "{}{}{}",
             self.outer_left.case_char(Chirality::L),
             self.center.case_char(Chirality::L),
             self.outer_right.case_char(Chirality::L)
-        )
+        );
+        if self.center_units.iter().all(|&u| u) {
+            base
+        } else {
+            // Partial loads carry a second distinct interface motif; surface the filler center so
+            // diversity clustering and `iface_key` do not collapse different loads together.
+            format!("{}/{}", base, self.center_alt.case_char(Chirality::L))
+        }
+    }
+
+    /// Number of repeat units carrying the (possibly `Trp`) `center` residue.
+    fn center_load(&self) -> usize {
+        self.center_units.iter().filter(|&&u| u).count()
     }
 
     fn small_outer_score(&self, bonus: f64) -> f64 {
@@ -710,7 +938,11 @@ impl TriadChromosome {
             idx[layout.left_flank_indices[t]] =
                 res_idx(self.left_overrides[t].unwrap_or(self.base_left));
             idx[layout.outer_left_indices[t]] = res_idx(self.outer_left);
-            idx[layout.center_indices[t]] = res_idx(self.center);
+            idx[layout.center_indices[t]] = res_idx(if self.center_units[t] {
+                self.center
+            } else {
+                self.center_alt
+            });
             idx[layout.outer_right_indices[t]] = res_idx(self.outer_right);
             idx[layout.right_flank_indices[t]] =
                 res_idx(self.right_overrides[t].unwrap_or(self.base_right));
@@ -764,6 +996,8 @@ impl TriadChromosome {
 struct TriadStage1Hit {
     indices: Vec<usize>,
     motif: String,
+    /// Number of repeat units carrying the class center residue (`4` unless a partial load).
+    center_load: usize,
     small_outer_score: f64,
     surr_tgt: f64,
     surr_gap: f64,
@@ -786,16 +1020,32 @@ fn generate_stage1_triad_class(
     layout: &TriadLayout,
     center_class: TriadCenterClass,
     flank_mode: TriadFlankMode,
+    center_load: usize,
     surrogate: &PairSurrogateModel,
     config: &TriadWorkflowConfig,
     rng: &mut ChaCha8Rng,
 ) -> Vec<TriadStage1Hit> {
     let pools = TriadResiduePools::for_config(config);
     let center_choices = pools.center_choices(center_class);
+    let Some(center_units) = trp_unit_pattern(center_load) else {
+        return Vec::new();
+    };
+    let partial_load = !center_units.iter().all(|&u| u);
+    // Non-center units take a shared filler from the aliphatic pool, which keeps them identical
+    // to one another; if that pool was excluded away there is no valid partial design.
+    if partial_load && pools.center_aliphatic.is_empty() {
+        return Vec::new();
+    }
 
     let mut chrom = TriadChromosome {
         outer_left: *pools.small_outer.choose(rng).unwrap(),
         center: *center_choices.choose(rng).unwrap(),
+        center_alt: if partial_load {
+            *pools.center_aliphatic.choose(rng).unwrap()
+        } else {
+            *center_choices.choose(rng).unwrap()
+        },
+        center_units,
         outer_right: *pools.small_outer.choose(rng).unwrap(),
         base_left: *pools.uncharged_ext.choose(rng).unwrap(),
         base_right: *pools.uncharged_ext.choose(rng).unwrap(),
@@ -842,6 +1092,7 @@ fn generate_stage1_triad_class(
         Some(TriadStage1Hit {
             indices: idx,
             motif: c.motif_code(),
+            center_load: c.center_load(),
             small_outer_score: outer_bonus,
             surr_tgt: st,
             surr_gap,
@@ -869,6 +1120,7 @@ fn generate_stage1_triad_class(
     let mut archive = vec![TriadStage1Hit {
         indices: cur.indices.clone(),
         motif: cur.motif.clone(),
+        center_load: cur.center_load,
         small_outer_score: cur.small_outer_score,
         surr_tgt: cur.surr_tgt,
         surr_gap: cur.surr_gap,
@@ -891,7 +1143,11 @@ fn generate_stage1_triad_class(
                 next.outer_right = *pools.small_outer.choose(rng).unwrap();
             }
         } else if mv < 0.35 {
-            next.center = *center_choices.choose(rng).unwrap();
+            if partial_load && rng.random_bool(0.5) {
+                next.center_alt = *pools.center_aliphatic.choose(rng).unwrap();
+            } else {
+                next.center = *center_choices.choose(rng).unwrap();
+            }
         } else if mv < 0.55 {
             match rng.random_range(0..3) {
                 0 => next.base_left = *pools.uncharged_ext.choose(rng).unwrap(),
@@ -954,6 +1210,7 @@ fn generate_stage1_triad_class(
             archive.push(TriadStage1Hit {
                 indices: next_hit.indices.clone(),
                 motif: next_hit.motif.clone(),
+                center_load: next_hit.center_load,
                 small_outer_score: next_hit.small_outer_score,
                 surr_tgt: next_hit.surr_tgt,
                 surr_gap: next_hit.surr_gap,
@@ -969,6 +1226,10 @@ fn generate_stage1_triad_class(
 struct TriadSeed {
     center_class: TriadCenterClass,
     flank_mode: TriadFlankMode,
+    center_load: usize,
+    trp_count: usize,
+    /// Sequence-derived side-chain heavy atoms per chain; the ranking size normaliser.
+    sc_heavy_atoms: f64,
     triad_motif: String,
     small_outer_score: f64,
     seq: Sequence,
@@ -1213,16 +1474,26 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
     daspr_cfg: &DasprConfig,
 ) -> Result<TriadWorkflowReport, OligomerError> {
     let layout = TriadLayout::build(config.schedule)?;
+    // A Stage-1 job is (center class, flank mode, center load). Only the Trp class fans out over
+    // `trp_unit_loads`; the aliphatic/aromatic controls stay at a full 4-unit repeat.
     let mut class_jobs = Vec::new();
     for &cc in &config.center_classes {
+        let loads: Vec<usize> = if cc.is_trp() {
+            config.trp_unit_loads.clone()
+        } else {
+            vec![4]
+        };
         for &fm in &config.flank_modes {
-            class_jobs.push((cc, fm));
+            for &load in &loads {
+                class_jobs.push((cc, fm, load));
+            }
         }
     }
 
     struct RawTriadHit {
         center_class: TriadCenterClass,
         flank_mode: TriadFlankMode,
+        center_load: usize,
         motif: String,
         small_outer_score: f64,
         indices: Vec<usize>,
@@ -1233,7 +1504,7 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
     }
 
     let mut raw_hits = Vec::new();
-    for (c_idx, &(cc, fm)) in class_jobs.iter().enumerate() {
+    for (c_idx, &(cc, fm, load)) in class_jobs.iter().enumerate() {
         let class_samples: Vec<TriadStage1Hit> = (0..config.sa_restarts_per_class)
             .into_par_iter()
             .flat_map(|r_idx| {
@@ -1241,7 +1512,7 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
                     ^ ((c_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
                     ^ ((r_idx as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
                 let mut rng = ChaCha8Rng::seed_from_u64(seed);
-                generate_stage1_triad_class(&layout, cc, fm, surrogate, config, &mut rng)
+                generate_stage1_triad_class(&layout, cc, fm, load, surrogate, config, &mut rng)
             })
             .collect();
 
@@ -1251,6 +1522,7 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
             raw_hits.push(RawTriadHit {
                 center_class: cc,
                 flank_mode: fm,
+                center_load: h.center_load,
                 motif: h.motif,
                 small_outer_score: h.small_outer_score,
                 indices: h.indices,
@@ -1280,16 +1552,21 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
         (config.max_seq_identity + 0.05).min(0.92),
         (stage2_target / class_jobs.len().max(1)).max(1),
         |h| h.seq_core.as_str(),
-        |h| format!("{}:{}", h.center_class.label(), h.motif),
+        |h| triad_class_key(h.center_class, h.center_load, &h.motif),
         |h| {
             format!(
-                "{}:{}:{}",
-                h.center_class.label(),
-                h.flank_mode.label(),
-                h.motif
+                "{}:{}",
+                triad_class_key(h.center_class, h.center_load, &h.motif),
+                h.flank_mode.label()
             )
         },
-        |h| format!("{}:{}", h.center_class.label(), h.flank_mode.label()),
+        |h| {
+            format!(
+                "{}:{}",
+                triad_subclass_key(h.center_class, h.center_load),
+                h.flank_mode.label()
+            )
+        },
     );
     if stage2_pool.is_empty() {
         return Err(OligomerError::Evaluation(
@@ -1322,6 +1599,9 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
                 aligned_phi_deg: aligned_phi,
                 center_class: h.center_class,
                 flank_mode: h.flank_mode,
+                center_load: h.center_load,
+                trp_count: count_trp(&h.seq_core),
+                sc_heavy_atoms: sequence_sc_heavy_atoms(&h.indices),
                 triad_motif: h.motif,
                 small_outer_score: h.small_outer_score,
                 seq_with_caps: format_capped_sequence(&seq),
@@ -1461,11 +1741,21 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
         coarse_sel_gap[ci] = gap;
     }
 
+    // Coarse promotion uses the size-normalised objective restricted to the terms available
+    // before packing: buried SASA and inter-chain energy only exist after Stage-3B, so the
+    // interface and pack weights enter later, in `triad_stability_score`.
+    let coarse_score = |i: usize| -> f64 {
+        let n = seeds[i].sc_heavy_atoms;
+        if !n.is_finite() || n <= 0.0 {
+            return f64::INFINITY;
+        }
+        (coarse_target_assoc[i] - config.selectivity_weight * coarse_sel_gap[i]) / n
+    };
     let mut ranked: Vec<usize> = (0..seeds.len()).collect();
     ranked.sort_by(|&a, &b| {
-        let sa = coarse_target_assoc[a] - 0.35 * coarse_sel_gap[a];
-        let sb = coarse_target_assoc[b] - 0.35 * coarse_sel_gap[b];
-        sa.total_cmp(&sb).then_with(|| a.cmp(&b))
+        coarse_score(a)
+            .total_cmp(&coarse_score(b))
+            .then_with(|| a.cmp(&b))
     });
 
     let promo_div = DiversityConfig {
@@ -1638,6 +1928,11 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
             let h0 = &opt_res.best_spec.helices[0];
             let e_int = opt_res.best_energy.internal.total;
             let e_per_chain = e_int / (m_chains as f64);
+            let de_assoc_per_chain = e_per_chain - seed.e_r;
+            let e_inter_per_chain = opt_res.best_energy.interaction.total / (m_chains as f64);
+            // Size normaliser: a packed Trp interface must win on complementarity, not atom count.
+            let n_sc = sasa.sc_heavy_atoms_per_chain;
+            let inv_sc = if n_sc > 0.0 { 1.0 / n_sc } else { 0.0 };
 
             let ev = TriadOligomerEval {
                 candidate_id: cand_id,
@@ -1645,6 +1940,8 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
                 schedule: config.schedule,
                 center_class: seed.center_class,
                 flank_mode: seed.flank_mode,
+                trp_load: seed.center_load,
+                trp_count: seed.trp_count,
                 triad_motif: seed.triad_motif.clone(),
                 state_label: state.label.clone(),
                 num_chains: m_chains,
@@ -1662,8 +1959,11 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
                 buried_sc_hydro_fraction: sasa.buried_sc_hydro_fraction,
                 e_bundle_internal: e_int,
                 e_per_chain,
-                de_assoc_per_chain: e_per_chain - seed.e_r,
-                e_inter_per_chain: opt_res.best_energy.interaction.total / (m_chains as f64),
+                de_assoc_per_chain,
+                e_inter_per_chain,
+                sc_heavy_atoms_per_chain: n_sc,
+                de_assoc_per_sc_atom: de_assoc_per_chain * inv_sc,
+                e_inter_per_sc_atom: e_inter_per_chain * inv_sc,
                 still_minimizing: conv.still_minimizing,
                 tail_drop_per_chain: conv.tail_drop_per_chain,
                 last_gen_drop_per_chain: conv.last_gen_drop_per_chain,
@@ -1756,6 +2056,8 @@ fn run_triad_workflow_inner<F: ForceField + ?Sized>(
             schedule: config.schedule,
             center_class: seed.center_class,
             flank_mode: seed.flank_mode,
+            trp_load: seed.center_load,
+            trp_count: seed.trp_count,
             triad_motif: seed.triad_motif.clone(),
             left_flank_codes: seed.left_flank_codes.clone(),
             right_flank_codes: seed.right_flank_codes.clone(),
@@ -1888,7 +2190,7 @@ mod tests {
             for cc in [TriadCenterClass::Aliphatic, TriadCenterClass::Aromatic] {
                 for fm in [TriadFlankMode::ParallelBias, TriadFlankMode::MixedFlank] {
                     let mut rng = ChaCha8Rng::seed_from_u64(42);
-                    let hits = generate_stage1_triad_class(&layout, cc, fm, &model, &cfg, &mut rng);
+                    let hits = generate_stage1_triad_class(&layout, cc, fm, 4, &model, &cfg, &mut rng);
                     assert!(!hits.is_empty(), "expected hits for {schedule:?}/{cc:?}/{fm:?}");
                     let last = hits.last().unwrap();
                     let net_q = net_charge_of(&last.indices);
@@ -1987,7 +2289,7 @@ mod tests {
             for cc in [TriadCenterClass::Aliphatic, TriadCenterClass::Aromatic] {
                 for fm in [TriadFlankMode::ParallelBias, TriadFlankMode::MixedFlank] {
                     let mut rng = ChaCha8Rng::seed_from_u64(42);
-                    let hits = generate_stage1_triad_class(&layout, cc, fm, &model, &cfg, &mut rng);
+                    let hits = generate_stage1_triad_class(&layout, cc, fm, 4, &model, &cfg, &mut rng);
                     assert!(!hits.is_empty());
                     for hit in &hits {
                         for &ix in &hit.indices {
@@ -2121,5 +2423,226 @@ mod tests {
         assert_eq!(selected.len(), 80);
         let unique_motifs: HashSet<String> = selected.iter().map(|i| i.motif.clone()).collect();
         assert_eq!(unique_motifs.len(), 54);
+    }
+}
+
+#[cfg(test)]
+mod trp_tests {
+    use super::*;
+    use crate::probe::CHEM_GROUP_ORDER;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    fn trp_cfg(schedule: RepeatSchedule) -> TriadWorkflowConfig {
+        TriadWorkflowConfig {
+            schedule,
+            sa_steps: 300,
+            ..TriadWorkflowConfig::default()
+        }
+    }
+
+    #[test]
+    fn trp_loads_place_exactly_n_tryptophans_at_the_expected_repeat_units() {
+        let model = crate::design::tests::synthetic_surrogate();
+        for schedule in [RepeatSchedule::Repeat6x4, RepeatSchedule::Repeat6766] {
+            let layout = TriadLayout::build(schedule).unwrap();
+            let cfg = trp_cfg(schedule);
+            for load in [1usize, 2, 3, 4] {
+                let pattern = trp_unit_pattern(load).unwrap();
+                for fm in [TriadFlankMode::ParallelBias, TriadFlankMode::MixedFlank] {
+                    let mut rng = ChaCha8Rng::seed_from_u64(7);
+                    let hits = generate_stage1_triad_class(
+                        &layout,
+                        TriadCenterClass::Trp,
+                        fm,
+                        load,
+                        &model,
+                        &cfg,
+                        &mut rng,
+                    );
+                    assert!(
+                        !hits.is_empty(),
+                        "expected hits for {schedule:?}/trp/load{load}/{fm:?}"
+                    );
+                    for h in &hits {
+                        assert_eq!(h.center_load, load, "recorded load should match the job");
+                        let mut n_trp = 0usize;
+                        for (u, &ci) in layout.center_indices.iter().enumerate() {
+                            let res = CHEM_GROUP_ORDER[h.indices[ci]];
+                            if pattern[u] {
+                                assert_eq!(
+                                    res,
+                                    CanonicalResidue::Trp,
+                                    "unit {u} should carry Trp at load {load}"
+                                );
+                            } else {
+                                assert_ne!(
+                                    res,
+                                    CanonicalResidue::Trp,
+                                    "unit {u} should not carry Trp at load {load}"
+                                );
+                            }
+                            if res == CanonicalResidue::Trp {
+                                n_trp += 1;
+                            }
+                        }
+                        assert_eq!(n_trp, load, "total Trp count must equal the load");
+
+                        // Repetition: every non-Trp center unit shares one filler residue.
+                        let fillers: HashSet<CanonicalResidue> = layout
+                            .center_indices
+                            .iter()
+                            .enumerate()
+                            .filter(|(u, _)| !pattern[*u])
+                            .map(|(_, &ci)| CHEM_GROUP_ORDER[h.indices[ci]])
+                            .collect();
+                        assert!(
+                            fillers.len() <= 1,
+                            "non-Trp center units must stay identical, got {fillers:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_load_trp_class_matches_the_fully_repetitive_center_behavior() {
+        let model = crate::design::tests::synthetic_surrogate();
+        let layout = TriadLayout::build(RepeatSchedule::Repeat6x4).unwrap();
+        let cfg = trp_cfg(RepeatSchedule::Repeat6x4);
+        let mut rng = ChaCha8Rng::seed_from_u64(11);
+        let hits = generate_stage1_triad_class(
+            &layout,
+            TriadCenterClass::Trp,
+            TriadFlankMode::ParallelBias,
+            4,
+            &model,
+            &cfg,
+            &mut rng,
+        );
+        assert!(!hits.is_empty());
+        for h in &hits {
+            // A full load leaves the motif code unqualified, exactly as the legacy classes.
+            assert!(
+                !h.motif.contains('/'),
+                "full-load motif should carry no filler suffix, got {}",
+                h.motif
+            );
+            assert_eq!(count_trp(&h.motif), 1, "motif center should be W");
+        }
+    }
+
+    #[test]
+    fn partial_trp_load_motif_distinguishes_the_filler_center() {
+        let model = crate::design::tests::synthetic_surrogate();
+        let layout = TriadLayout::build(RepeatSchedule::Repeat6x4).unwrap();
+        let cfg = trp_cfg(RepeatSchedule::Repeat6x4);
+        let mut rng = ChaCha8Rng::seed_from_u64(13);
+        let hits = generate_stage1_triad_class(
+            &layout,
+            TriadCenterClass::Trp,
+            TriadFlankMode::MixedFlank,
+            2,
+            &model,
+            &cfg,
+            &mut rng,
+        );
+        assert!(!hits.is_empty());
+        assert!(
+            hits.iter().all(|h| h.motif.contains('/')),
+            "partial loads must expose the filler center so diversity keys stay distinct"
+        );
+        assert_ne!(
+            triad_subclass_key(TriadCenterClass::Trp, 1),
+            triad_subclass_key(TriadCenterClass::Trp, 2),
+            "loads must stratify separately"
+        );
+        assert_eq!(
+            triad_subclass_key(TriadCenterClass::Aromatic, 4),
+            "aromatic",
+            "control classes keep their original labels"
+        );
+    }
+
+    #[test]
+    fn excluding_tryptophan_with_the_trp_class_is_rejected() {
+        let cfg = TriadWorkflowConfig {
+            center_classes: vec![TriadCenterClass::Trp],
+            excluded_residues: vec![CanonicalResidue::Trp],
+            ..TriadWorkflowConfig::default()
+        };
+        let err = validate_config(&cfg).expect_err("excluding W must not silently empty the pool");
+        assert!(
+            format!("{err}").contains("center class 'trp'"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn out_of_range_trp_load_is_rejected() {
+        let cfg = TriadWorkflowConfig {
+            trp_unit_loads: vec![0],
+            ..TriadWorkflowConfig::default()
+        };
+        let err = validate_config(&cfg).expect_err("load 0 must be rejected");
+        assert!(format!("{err}").contains("1..=4"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn stability_score_prefers_the_better_packed_interface_over_the_bigger_one() {
+        let w = StabilityWeights::default();
+        // A Trp-rich chain with ~40% more side-chain atoms and a proportionally larger raw
+        // association energy, but a *worse* buried hydrophobic fraction: it is bigger, not better.
+        let bulky = triad_stability_score(-84.0, -70.0, 0.28, 12.0, 140.0, &w);
+        // A compact chain: less raw energy, but tighter packing per atom.
+        let compact = triad_stability_score(-62.0, -52.0, 0.45, 12.0, 100.0, &w);
+        assert!(
+            compact < bulky,
+            "normalisation should rank the better-packed chain first (compact={compact:.4}, bulky={bulky:.4})"
+        );
+        // On the raw per-chain numbers the bulky chain would have won outright (-84 vs -62);
+        // only the per-atom divisor and the packing fraction reverse the order.
+    }
+
+    #[test]
+    fn stability_score_is_finite_and_ordered_for_degenerate_inputs() {
+        let w = StabilityWeights::default();
+        assert_eq!(
+            triad_stability_score(-10.0, -5.0, 0.3, 1.0, 0.0, &w),
+            f64::INFINITY,
+            "a zero-atom chain must sort last rather than produce NaN"
+        );
+        assert_eq!(
+            triad_stability_score(-10.0, -5.0, 0.3, 1.0, f64::NAN, &w),
+            f64::INFINITY
+        );
+        let a = triad_stability_score(-50.0, -40.0, 0.40, 10.0, 100.0, &w);
+        let b = triad_stability_score(-50.0, -40.0, 0.20, 10.0, 100.0, &w);
+        assert!(a < b, "more buried hydrophobic fraction must score better");
+    }
+
+    #[test]
+    fn sequence_side_chain_atom_counts_match_hand_counts() {
+        let idx_of = |r: CanonicalResidue| CHEM_GROUP_ORDER.iter().position(|&c| c == r).unwrap();
+        // Gly 0 + Ala 1 + Trp 10 + Lys 5 = 16
+        let seq = vec![
+            idx_of(CanonicalResidue::Gly),
+            idx_of(CanonicalResidue::Ala),
+            idx_of(CanonicalResidue::Trp),
+            idx_of(CanonicalResidue::Lys),
+        ];
+        assert_eq!(sequence_sc_heavy_atoms(&seq), 16.0);
+        assert_eq!(CanonicalResidue::Trp.sidechain_heavy_atom_count(), 10);
+        assert_eq!(CanonicalResidue::Gly.sidechain_heavy_atom_count(), 0);
+        assert_eq!(CanonicalResidue::Ala.sidechain_heavy_atom_count(), 1);
+    }
+
+    #[test]
+    fn count_trp_handles_caps_and_both_chiralities() {
+        assert_eq!(count_trp("Ac-AWaWsK-NH2"), 2);
+        assert_eq!(count_trp("AAAA"), 0);
+        // The 'c' of the Ac- cap must not be mistaken for a residue.
+        assert_eq!(count_trp("Ac-AAAA-NH2"), 0);
     }
 }

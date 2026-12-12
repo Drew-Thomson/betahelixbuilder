@@ -1057,6 +1057,11 @@ pub struct SasaReport {
     pub buried_sc_hydro_per_chain: f64,
     /// Fraction of isolated side-chain hydrophobic SASA buried upon assembly (`0..=1`).
     pub buried_sc_hydro_fraction: f64,
+    /// Mean side-chain heavy-atom count per chain (excludes backbone, caps, and hydrogens).
+    ///
+    /// Used to size-normalise energy terms so that bulky residues (notably `Trp`) cannot win on
+    /// raw atom count alone.
+    pub sc_heavy_atoms_per_chain: f64,
 }
 
 pub(crate) fn bondi_vdw_radius(element: &str, atom_name: &str) -> f64 {
@@ -1169,6 +1174,7 @@ pub fn compute_buried_sasa<F: ForceField + ?Sized>(
     let mut all_atoms = Vec::new();
     let mut sum_chain_total = 0.0;
     let mut sum_chain_hydro = 0.0;
+    let mut sc_heavy_atoms = 0usize;
 
     for chain in &structure.chains {
         let mut chain_atoms = Vec::new();
@@ -1183,6 +1189,9 @@ pub fn compute_buried_sasa<F: ForceField + ?Sized>(
                 let r_vdw = bondi_vdw_radius(&atom.element, &atom.atom_name);
                 let is_bb = is_adjacent_backbone_atom(&res.res_name, &atom.atom_name);
                 let is_hydro = !is_bb && ff.is_hydrophobic_atom(&res.res_name, &atom.atom_name);
+                if !is_bb {
+                    sc_heavy_atoms += 1;
+                }
                 let sasa_atom = SasaAtom {
                     x: atom.pos.x,
                     y: atom.pos.y,
@@ -1216,6 +1225,7 @@ pub fn compute_buried_sasa<F: ForceField + ?Sized>(
         sum_chain_sasa_hydro: sum_chain_hydro,
         buried_sc_hydro_per_chain: buried_hydro / (m_chains as f64),
         buried_sc_hydro_fraction: frac,
+        sc_heavy_atoms_per_chain: (sc_heavy_atoms as f64) / (m_chains as f64),
     }
 }
 

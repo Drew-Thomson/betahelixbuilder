@@ -19,14 +19,16 @@ use betahelixbuilder::{
     MonomerNegativeDesignConfig, MonomerSpec, NCap, OligomerState, OligomerWorkflowConfig,
     OptObjective, OptimizeSpec, Orientation, PairSurrogateModel, ParamValue, ProbeConfig, RankBy,
     RepeatSchedule, ScoredStructure, SeamComposition, SeamPattern, SeamWidth, Sequence, ShardSpec,
-    Symmetry, TriadDeCheckpointRecord, TriadOligomerEval, TriadWorkflowConfig, TwistMode,
+    StabilityWeights, Symmetry, TriadCenterClass, TriadDeCheckpointRecord, TriadOligomerEval,
+    TriadWorkflowConfig, TwistMode,
     build_beta_helix, build_bundle, bundle_target_sequences, bundle_to_pdb_string,
     default_dimer_trimer_tetramer_targets, default_trimer_tetramer_targets, design_abcdef_hexamers,
     design_hexamers, design_membrane_oligomers, design_oligomers, design_repeat_triad_oligomers,
     design_sequences, evaluate_bundle, interaction_energy, internal_energy, kabsch_rmsd,
     load_or_build_surrogate, optimize_bundle, pack_bundle, pack_bundle_to_structure, pack_chain,
     pack_chain_to_structure, probe_pair_interactions, resolve_daspr_available,
-    run_monomer_campaign, select_diverse_top_n, synthesis_friendly_exclusions, to_pdb_string,
+    count_trp, default_trp_unit_loads, run_monomer_campaign, select_diverse_top_n, synthesis_friendly_exclusions,
+    to_pdb_string, triad_stability_score, triad_subclass_key,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
@@ -1454,6 +1456,26 @@ struct CampaignArgs {
     #[arg(long)]
     target_states: Option<String>,
 
+    /// Comma-separated triad center classes to scan (`aliphatic`, `aromatic`, `trp`).
+    #[arg(long)]
+    center_classes: Option<String>,
+
+    /// Comma-separated tryptophan loads in repeat units for the `trp` center class (e.g. `1,2,4`).
+    #[arg(long)]
+    trp_loads: Option<String>,
+
+    /// Weight on normalised inter-chain energy in the triad stability score.
+    #[arg(long, default_value_t = 0.5)]
+    interface_weight: f64,
+
+    /// Weight on buried side-chain hydrophobic fraction in the triad stability score.
+    #[arg(long, default_value_t = 1.0)]
+    pack_weight: f64,
+
+    /// Weight on the normalised selectivity gap in the triad stability score.
+    #[arg(long, default_value_t = 0.35)]
+    selectivity_weight: f64,
+
     #[arg(long)]
     plot: bool,
 }
@@ -2696,6 +2718,12 @@ struct ExportedCandidate {
     dg_insert: f64,
     pore_diameter_a: f64,
     hydro_sasa_per_chain: f64,
+    /// Tryptophan count per chain (the near-UV CD reporter load); `0` for non-triad goals.
+    trp_count: usize,
+    /// Fraction of side-chain hydrophobic SASA buried on assembly (`0..=1`), size-normalised.
+    buried_sc_hydro_fraction: f64,
+    /// Side-chain heavy atoms per chain, the divisor behind `score_primary` for triad goals.
+    sc_heavy_atoms: f64,
     passed_gates: bool,
     iface_key: String,
     pdb_text: String,
@@ -2772,14 +2800,14 @@ fn export_top_candidates(
     let csv_path = out_dir.join(format!("top{target_n}_candidates.csv"));
     let fasta_path = out_dir.join(format!("top{target_n}_order.fasta"));
     let mut csv_buf = String::from(
-        "rank,goal,subclass,sequence_with_caps,sequence_core,best_state,num_chains,target_energy_or_dg_assoc,handedness_gap,selectivity_gap,dg_insert,pore_diameter_a,hydro_sasa_per_chain,passed_gates,runner_up_state,state_selectivity_gap\n",
+        "rank,goal,subclass,sequence_with_caps,sequence_core,best_state,num_chains,stability_score,handedness_gap,selectivity_gap,dg_insert,pore_diameter_a,hydro_sasa_per_chain,buried_sc_hydro_fraction,sc_heavy_atoms,trp_count,passed_gates,runner_up_state,state_selectivity_gap\n",
     );
     let mut fasta_buf = String::new();
 
     for (idx, c) in selected.iter().enumerate() {
         let rank = idx + 1;
         csv_buf.push_str(&format!(
-            "{},{},{},{},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.2},{},{},{:.4}\n",
+            "{},{},{},{},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.2},{:.4},{:.0},{},{},{},{:.4}\n",
             rank,
             c.goal,
             c.subclass,
@@ -2793,17 +2821,21 @@ fn export_top_candidates(
             c.dg_insert,
             c.pore_diameter_a,
             c.hydro_sasa_per_chain,
+            c.buried_sc_hydro_fraction,
+            c.sc_heavy_atoms,
+            c.trp_count,
             c.passed_gates,
             c.runner_up_state,
             c.state_selectivity_gap,
         ));
         fasta_buf.push_str(&format!(
-            ">cand_{rank:03}|{goal}|{sub}|{st}|sel={sel:+.2}|score={sc:.2}\n{core}\n",
+            ">cand_{rank:03}|{goal}|{sub}|{st}|sel={sel:+.2}|score={sc:.3}|w={w}\n{core}\n",
             goal = c.goal,
             sub = c.subclass,
             st = c.best_state,
             sel = c.selectivity_gap,
             sc = c.score_primary,
+            w = c.trp_count,
             core = c.sequence_core,
         ));
         if !c.pdb_text.trim().is_empty() {
@@ -2908,6 +2940,8 @@ fn aggregate_water_de_records(
             0.0
         };
         let iface: String = core.chars().step_by(3).collect();
+        let trp_count = count_trp(&core);
+        let sc_heavy_atoms = sequence_sc_heavy_atoms_of_core(&core);
         out.push(ExportedCandidate {
             goal: "water_oligomer".to_string(),
             subclass,
@@ -2923,6 +2957,9 @@ fn aggregate_water_de_records(
             dg_insert: 0.0,
             pore_diameter_a: if best_tgt_pore.is_finite() { best_tgt_pore } else { 0.0 },
             hydro_sasa_per_chain: best_tgt_sasa,
+            trp_count,
+            buried_sc_hydro_fraction: 0.0,
+            sc_heavy_atoms,
             passed_gates: sel > 0.0,
             iface_key: iface,
             pdb_text: best_tgt_pdb,
@@ -2972,6 +3009,8 @@ fn aggregate_membrane_de_records(
         };
         let passed = tgt.dg_insertion_est < max_dg_insert && tgt.min_pore_diameter_a >= min_pore_diam;
         let iface: String = core.chars().step_by(3).collect();
+        let trp_count = count_trp(&core);
+        let sc_heavy_atoms = sequence_sc_heavy_atoms_of_core(&core);
         out.push(ExportedCandidate {
             goal: "membrane_oligomer".to_string(),
             subclass: format!(
@@ -2991,6 +3030,9 @@ fn aggregate_membrane_de_records(
             dg_insert: tgt.dg_insertion_est,
             pore_diameter_a: tgt.min_pore_diameter_a,
             hydro_sasa_per_chain: tgt.buried_interface_sasa_per_chain,
+            trp_count,
+            buried_sc_hydro_fraction: 0.0,
+            sc_heavy_atoms,
             passed_gates: passed,
             iface_key: iface,
             pdb_text: tgt.best_pdb.clone(),
@@ -2999,9 +3041,18 @@ fn aggregate_membrane_de_records(
     out
 }
 
+/// Sums side-chain heavy atoms over an uncapped one-letter core sequence (L and D alike).
+fn sequence_sc_heavy_atoms_of_core(core: &str) -> f64 {
+    core.chars()
+        .filter_map(|c| CanonicalResidue::from_case_char(c).ok())
+        .map(|(r, _, _)| r.sidechain_heavy_atom_count() as f64)
+        .sum()
+}
+
 fn aggregate_triad_de_records(
     evals: Vec<TriadOligomerEval>,
     goal_slug: &str,
+    weights: &StabilityWeights,
 ) -> Vec<ExportedCandidate> {
     let mut dedup: HashMap<(String, String), TriadOligomerEval> = HashMap::new();
     for ev in evals {
@@ -3047,19 +3098,28 @@ fn aggregate_triad_de_records(
         };
         let passed =
             sel > 0.0 && tgt.de_assoc_per_chain < 0.0 && tgt.min_interchain_ca_dist <= 10.0;
+        let sc_heavy = sequence_sc_heavy_atoms_of_core(&core);
+        let score_primary = triad_stability_score(
+            tgt.de_assoc_per_chain,
+            tgt.e_inter_per_chain,
+            tgt.buried_sc_hydro_fraction,
+            sel,
+            sc_heavy,
+            weights,
+        );
         out.push(ExportedCandidate {
             goal: goal_slug.to_string(),
             subclass: format!(
                 "{}:{}:{}",
                 tgt.schedule.label(),
-                tgt.center_class.label(),
+                triad_subclass_key(tgt.center_class, tgt.trp_load),
                 tgt.flank_mode.label()
             ),
             sequence_with_caps: seq,
             sequence_core: core,
             best_state: tgt.state_label.clone(),
             num_chains: tgt.num_chains,
-            score_primary: tgt.de_assoc_per_chain,
+            score_primary,
             hand_gap: tgt.e_3d_hand_gap,
             selectivity_gap: sel,
             runner_up_state,
@@ -3067,6 +3127,9 @@ fn aggregate_triad_de_records(
             dg_insert: 0.0,
             pore_diameter_a: 0.0,
             hydro_sasa_per_chain: tgt.buried_sc_hydro_sasa_per_chain,
+            trp_count: tgt.trp_count,
+            buried_sc_hydro_fraction: tgt.buried_sc_hydro_fraction,
+            sc_heavy_atoms: sc_heavy,
             passed_gates: passed,
             iface_key: format!("{}:{}", tgt.schedule.label(), tgt.triad_motif),
             pdb_text: tgt.best_pdb.clone(),
@@ -3085,6 +3148,8 @@ fn monomer_cands_to_exported(cands: Vec<DesignCandidate>) -> Vec<ExportedCandida
                 (None, Some(d1)) => d1,
                 (None, None) => c.e_3d_hand_gap,
             };
+            let trp_count = count_trp(&c.sequence_core);
+            let sc_heavy_atoms = sequence_sc_heavy_atoms_of_core(&c.sequence_core);
             ExportedCandidate {
                 goal: "monomer".to_string(),
                 subclass: c.subclass_label,
@@ -3100,6 +3165,9 @@ fn monomer_cands_to_exported(cands: Vec<DesignCandidate>) -> Vec<ExportedCandida
                 dg_insert: 0.0,
                 pore_diameter_a: 0.0,
                 hydro_sasa_per_chain: c.dimer_max_buried_hydro_sasa.unwrap_or(0.0),
+                trp_count,
+                buried_sc_hydro_fraction: 0.0,
+                sc_heavy_atoms,
                 passed_gates: c.passed_monomer_gate,
                 iface_key: c.frame_a,
                 pdb_text: c.target_pdb,
@@ -3121,6 +3189,69 @@ fn resolve_campaign_exclusions(args: &CampaignArgs) -> Result<Vec<CanonicalResid
     }
     let mut out: Vec<CanonicalResidue> = set.into_iter().collect();
     out.sort_by_key(|aa| aa.case_char(Chirality::L));
+    Ok(out)
+}
+
+/// Weights for the size-normalised triad stability objective, from CLI flags.
+fn resolve_stability_weights(args: &CampaignArgs) -> StabilityWeights {
+    StabilityWeights {
+        interface: args.interface_weight,
+        pack: args.pack_weight,
+        selectivity: args.selectivity_weight,
+    }
+}
+
+/// Parses `--center-classes`, defaulting to the full aliphatic/aromatic/trp panel.
+fn resolve_center_classes(
+    args: &CampaignArgs,
+) -> Result<Vec<TriadCenterClass>, Box<dyn std::error::Error>> {
+    let Some(raw) = &args.center_classes else {
+        return Ok(TriadWorkflowConfig::default().center_classes);
+    };
+    let mut out = Vec::new();
+    for tok in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let cc = match tok.to_ascii_lowercase().as_str() {
+            "aliphatic" => TriadCenterClass::Aliphatic,
+            "aromatic" => TriadCenterClass::Aromatic,
+            "trp" | "w" | "tryptophan" => TriadCenterClass::Trp,
+            other => {
+                return Err(format!(
+                    "unknown center class '{other}' (expected aliphatic, aromatic, or trp)"
+                )
+                .into());
+            }
+        };
+        if !out.contains(&cc) {
+            out.push(cc);
+        }
+    }
+    if out.is_empty() {
+        return Err("--center-classes must name at least one class".into());
+    }
+    Ok(out)
+}
+
+/// Parses `--trp-loads` (repeat units carrying `Trp`), defaulting to `1,2,4`.
+fn resolve_trp_loads(args: &CampaignArgs) -> Result<Vec<usize>, Box<dyn std::error::Error>> {
+    let Some(raw) = &args.trp_loads else {
+        return Ok(default_trp_unit_loads());
+    };
+    let mut out = Vec::new();
+    for tok in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let load: usize = tok
+            .parse()
+            .map_err(|_| format!("invalid trp load '{tok}' (expected an integer in 1..=4)"))?;
+        if !(1..=4).contains(&load) {
+            return Err(format!("trp load must be in 1..=4, got {load}").into());
+        }
+        if !out.contains(&load) {
+            out.push(load);
+        }
+    }
+    if out.is_empty() {
+        return Err("--trp-loads must name at least one load".into());
+    }
+    out.sort_unstable();
     Ok(out)
 }
 
@@ -3146,6 +3277,9 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
     let excluded_residues = resolve_campaign_exclusions(&args)?;
     let exclude_arg = excluded_residues.contains(&CanonicalResidue::Arg);
     let triad_target_states = resolve_triad_target_states(&args)?;
+    let center_classes = resolve_center_classes(&args)?;
+    let trp_loads = resolve_trp_loads(&args)?;
+    let stability_weights = resolve_stability_weights(&args);
 
     let effective_repeat_mode = args.repeat_mode.unwrap_or(match args.goal {
         CliCampaignGoal::WaterTrimerTetramer | CliCampaignGoal::WaterDimerTrimerTetramer => {
@@ -3175,11 +3309,22 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .map(|aa| aa.case_char(Chirality::L).to_string())
         .collect();
-    let target_state_labels: Vec<String> = match args.goal {
-        CliCampaignGoal::WaterTrimerTetramer | CliCampaignGoal::WaterDimerTrimerTetramer => {
-            triad_target_states.iter().map(|s| s.label.clone()).collect()
-        }
-        _ => Vec::new(),
+    let is_triad_goal = matches!(
+        args.goal,
+        CliCampaignGoal::WaterTrimerTetramer | CliCampaignGoal::WaterDimerTrimerTetramer
+    );
+    let target_state_labels: Vec<String> = if is_triad_goal {
+        triad_target_states.iter().map(|s| s.label.clone()).collect()
+    } else {
+        Vec::new()
+    };
+    let (class_labels, manifest_trp_loads) = if is_triad_goal {
+        (
+            center_classes.iter().map(|c| c.label().to_string()).collect(),
+            trp_loads.clone(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
     };
     let manifest = CampaignManifest::new(
         args.goal.slug(),
@@ -3191,7 +3336,13 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
     .with_force_field(ff.name())
     .with_repeat_mode(effective_repeat_mode.label())
     .with_excluded_residues(excluded_codes)
-    .with_target_states(target_state_labels);
+    .with_target_states(target_state_labels)
+    .with_trp_scan(class_labels, manifest_trp_loads)
+    .with_stability_weights(
+        stability_weights.interface,
+        stability_weights.pack,
+        stability_weights.selectivity,
+    );
     store.write_manifest(&manifest)?;
     fs::create_dir_all(&args.out_dir)?;
     fs::write(
@@ -3329,6 +3480,9 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             let mut all_evals = Vec::new();
+            // Fall back to the workflow defaults rather than re-stating them here, so a change to
+            // the triad search budget is picked up by the CLI automatically.
+            let td = TriadWorkflowConfig::default();
             for (s_idx, schedule) in schedules.into_iter().enumerate() {
                 let triad_cfg = TriadWorkflowConfig {
                     schedule,
@@ -3336,13 +3490,18 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
                     exclude_arg,
                     excluded_residues: excluded_residues.clone(),
                     target_states: triad_target_states.clone(),
-                    sa_restarts_per_class: args.sa_restarts.unwrap_or(16),
-                    sa_steps: args.sa_steps.unwrap_or(2500),
-                    coarse_pool_size: args.coarse_pool.unwrap_or(80),
-                    top_de: args.top_de.unwrap_or(60),
-                    de_pop_size: args.de_pop.unwrap_or(16),
-                    de_generations: args.de_gens.unwrap_or(12),
-                    early_stop_patience: args.early_stop_patience.or(Some(4)),
+                    center_classes: center_classes.clone(),
+                    trp_unit_loads: trp_loads.clone(),
+                    interface_weight: stability_weights.interface,
+                    pack_weight: stability_weights.pack,
+                    selectivity_weight: stability_weights.selectivity,
+                    sa_restarts_per_class: args.sa_restarts.unwrap_or(td.sa_restarts_per_class),
+                    sa_steps: args.sa_steps.unwrap_or(td.sa_steps),
+                    coarse_pool_size: args.coarse_pool.unwrap_or(td.coarse_pool_size),
+                    top_de: args.top_de.unwrap_or(td.top_de),
+                    de_pop_size: args.de_pop.unwrap_or(td.de_pop_size),
+                    de_generations: args.de_gens.unwrap_or(td.de_generations),
+                    early_stop_patience: args.early_stop_patience.or(td.early_stop_patience),
                     max_seq_identity: args.max_seq_identity,
                     checkpoint_dir: Some(ckpt_dir.clone()),
                     resume: args.resume,
@@ -3369,7 +3528,7 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 all_evals.extend(rep.de_evaluations);
             }
-            aggregate_triad_de_records(all_evals, args.goal.slug())
+            aggregate_triad_de_records(all_evals, args.goal.slug(), &stability_weights)
         }
         CliCampaignGoal::MembraneOligomer => {
             let mem_cfg = MembraneWorkflowConfig {
@@ -3456,7 +3615,9 @@ fn run_merge_shards(args: MergeShardsArgs) -> Result<(), Box<dyn std::error::Err
                     r.eval
                 })
                 .collect();
-            aggregate_triad_de_records(evals, args.goal.slug())
+            // merge-shards re-ranks persisted evaluations; it has no weight flags of its own, so
+            // it uses the same defaults the campaign run would have used.
+            aggregate_triad_de_records(evals, args.goal.slug(), &StabilityWeights::default())
         }
         CliCampaignGoal::MembraneOligomer => {
             let recs: Vec<MembraneDeCheckpointRecord> =
