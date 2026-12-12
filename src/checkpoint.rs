@@ -64,6 +64,15 @@ pub struct CampaignManifest {
     pub excluded_residues: Vec<String>,
     #[serde(default)]
     pub target_states: Vec<String>,
+    /// Triad center classes scanned (`aliphatic`, `aromatic`, `trp`).
+    #[serde(default)]
+    pub center_classes: Vec<String>,
+    /// Tryptophan loads in repeat units scanned for the `trp` center class.
+    #[serde(default)]
+    pub trp_unit_loads: Vec<usize>,
+    /// Weights of the size-normalised stability objective: interface, pack, selectivity.
+    #[serde(default)]
+    pub stability_weights: Vec<f64>,
     pub version: String,
     pub timestamp_unix: u64,
 }
@@ -92,6 +101,9 @@ impl CampaignManifest {
             repeat_mode: String::new(),
             excluded_residues: Vec::new(),
             target_states: Vec::new(),
+            center_classes: Vec::new(),
+            trp_unit_loads: Vec::new(),
+            stability_weights: Vec::new(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             timestamp_unix: now,
         }
@@ -118,6 +130,19 @@ impl CampaignManifest {
     /// Stamps the manifest with target oligomer state labels.
     pub fn with_target_states(mut self, targets: Vec<String>) -> Self {
         self.target_states = targets;
+        self
+    }
+
+    /// Stamps the manifest with the triad center classes and tryptophan loads scanned.
+    pub fn with_trp_scan(mut self, center_classes: Vec<String>, trp_unit_loads: Vec<usize>) -> Self {
+        self.center_classes = center_classes;
+        self.trp_unit_loads = trp_unit_loads;
+        self
+    }
+
+    /// Stamps the manifest with the stability weights as `[interface, pack, selectivity]`.
+    pub fn with_stability_weights(mut self, interface: f64, pack: f64, selectivity: f64) -> Self {
+        self.stability_weights = vec![interface, pack, selectivity];
         self
     }
 }

@@ -117,6 +117,29 @@ impl CanonicalResidue {
     }
 
     /// Returns the dASPR-compatible case-encoded one-letter code (`G` for Gly).
+    /// Returns the number of heavy (non-hydrogen) side-chain atoms, counting from `CB` outward.
+    ///
+    /// Backbone `N`, `CA`, `C` and `O` are excluded, so `Gly` is `0` and `Ala` is `1`. Chirality is
+    /// irrelevant: an L and a D residue have identical side-chain composition.
+    ///
+    /// This is the size normaliser used to convert extensive interaction energies into per-atom
+    /// packing quality, so that bulky residues such as `Trp` (`10`) cannot outscore a smaller,
+    /// better-complemented interface purely by contributing more atoms.
+    pub fn sidechain_heavy_atom_count(self) -> u32 {
+        match self {
+            Self::Gly => 0,
+            Self::Ala => 1,
+            Self::Ser | Self::Cys => 2,
+            Self::Thr | Self::Val | Self::Pro => 3,
+            Self::Leu | Self::Ile | Self::Asn | Self::Asp | Self::Met => 4,
+            Self::Gln | Self::Glu | Self::Lys => 5,
+            Self::His => 6,
+            Self::Arg | Self::Phe => 7,
+            Self::Tyr => 8,
+            Self::Trp => 10,
+        }
+    }
+
     pub fn case_char(self, chirality: Chirality) -> char {
         let entry = RESIDUE_TABLE
             .iter()
