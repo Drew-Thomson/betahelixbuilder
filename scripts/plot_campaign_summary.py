@@ -75,6 +75,8 @@ def plot_campaign_summary(csv_paths: List[Path], output_png: Path) -> None:
 
     # Panel 1: Energy/Association vs Selectivity Gap
     ax0 = axes[0]
+    all_x = []
+    score_cols_used = set()
     for g, col in zip(goals, palette):
         sub = df[df["goal"].astype(str) == g]
         # `stability_score` replaced `target_energy_or_dg_assoc`; accept either so that
@@ -84,10 +86,12 @@ def plot_campaign_summary(csv_paths: List[Path], output_png: Path) -> None:
             if "stability_score" in sub.columns
             else "target_energy_or_dg_assoc"
         )
+        score_cols_used.add(score_col)
         x = pd.to_numeric(sub[score_col], errors="coerce").to_numpy()
         y = pd.to_numeric(sub["selectivity_gap"], errors="coerce").to_numpy()
         mask = np.isfinite(x) & np.isfinite(y)
         if np.any(mask):
+            all_x.append(x[mask])
             ax0.scatter(
                 x[mask],
                 y[mask],
@@ -99,9 +103,15 @@ def plot_campaign_summary(csv_paths: List[Path], output_png: Path) -> None:
                 label=f"{g} (n={int(np.sum(mask))})",
             )
     ax0.set_title("Stability vs. Specificity Selectivity")
-    ax0.set_xlabel(
-        r"Stability score (kcal/mol per side-chain heavy atom; lower is better)"
-    )
+    if (
+        score_cols_used == {"stability_score"}
+        and all_x
+        and float(np.nanmedian(np.concatenate(all_x))) < -10.0
+    ):
+        xlabel = r"Stability score (kcal/mol per chain; lower is better)"
+    else:
+        xlabel = r"Stability score (kcal/mol per side-chain heavy atom; lower is better)"
+    ax0.set_xlabel(xlabel)
     ax0.set_ylabel("Specificity / Anti-Decoy Gap (kcal/mol)")
     ax0.legend(loc="best", frameon=True)
     ax0.grid(alpha=0.25)

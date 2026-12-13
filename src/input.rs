@@ -398,6 +398,12 @@ pub struct HelixParams {
     pub handedness: Handedness,
     /// Initial azimuth offset (radians) at residue 0.
     pub phase_offset_rad: f64,
+    /// Optional non-helical `(phi, psi)` dihedral overrides (deg) for N-terminal residues.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub n_term_dihedrals: Vec<(f64, f64)>,
+    /// Optional non-helical `(phi, psi)` dihedral overrides (deg) for C-terminal residues.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub c_term_dihedrals: Vec<(f64, f64)>,
 }
 
 impl Default for HelixParams {
@@ -420,6 +426,8 @@ impl HelixParams {
             tilt_dl_deg: -84.5,
             handedness: Handedness::Right,
             phase_offset_rad: 0.0,
+            n_term_dihedrals: Vec::new(),
+            c_term_dihedrals: Vec::new(),
         }
     }
 
@@ -436,6 +444,8 @@ impl HelixParams {
             tilt_dl_deg: -82.6,
             handedness: Handedness::Right,
             phase_offset_rad: 0.0,
+            n_term_dihedrals: Vec::new(),
+            c_term_dihedrals: Vec::new(),
         }
     }
 
@@ -452,10 +462,14 @@ impl HelixParams {
             tilt_dl_deg: -86.5,
             handedness: Handedness::Right,
             phase_offset_rad: 0.0,
+            n_term_dihedrals: Vec::new(),
+            c_term_dihedrals: Vec::new(),
         }
     }
 
     /// Returns the spatial mirror enantiomer parameters with inverted handedness and L/D roles swapped.
+    ///
+    /// Clears chiral terminal dihedral overrides so the left-handed decoy remains parametric.
     pub fn mirror_enantiomer(&self) -> Self {
         Self {
             radius_l: self.radius_d,
@@ -471,6 +485,8 @@ impl HelixParams {
                 Handedness::Left => Handedness::Right,
             },
             phase_offset_rad: -self.phase_offset_rad,
+            n_term_dihedrals: Vec::new(),
+            c_term_dihedrals: Vec::new(),
         }
     }
 
@@ -505,6 +521,28 @@ impl HelixParams {
                     "all residues_per_turn_profile entries must be > 2.0",
                 ));
             }
+        }
+        for &(phi, psi) in &self.n_term_dihedrals {
+            if !phi.is_finite() || !psi.is_finite() {
+                return Err(InputError::InvalidParameter(
+                    "n_term_dihedrals angles must be finite",
+                ));
+            }
+        }
+        for &(phi, psi) in &self.c_term_dihedrals {
+            if !phi.is_finite() || !psi.is_finite() {
+                return Err(InputError::InvalidParameter(
+                    "c_term_dihedrals angles must be finite",
+                ));
+            }
+        }
+        if (!self.n_term_dihedrals.is_empty() || !self.c_term_dihedrals.is_empty())
+            && (n_residues < 3
+                || self.n_term_dihedrals.len() + self.c_term_dihedrals.len() >= n_residues)
+        {
+            return Err(InputError::InvalidParameter(
+                "terminal dihedrals must leave at least 1 rigid core residue",
+            ));
         }
         Ok(())
     }

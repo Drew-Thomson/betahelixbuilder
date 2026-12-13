@@ -1229,6 +1229,113 @@ pub fn compute_buried_sasa<F: ForceField + ?Sized>(
     }
 }
 
+/// Computes Shrake-Rupley exposed `(hydrophobic_sasa, polar_sasa)` over the first and last
+/// `term_window` core residues (`seq_id >= 1`, excluding `ACE`/`NH2`), occluded by all chain atoms.
+pub fn compute_terminal_sasa<F: ForceField + ?Sized>(
+    structure: &ScoredStructure,
+    ff: &F,
+    term_window: usize,
+    probe_radius: f64,
+    n_sphere_pts: usize,
+) -> (f64, f64) {
+    let Some(chain) = structure.chains.first() else {
+        return (0.0, 0.0);
+    };
+    let core_ids: Vec<i32> = chain
+        .residues
+        .iter()
+        .filter(|r| r.seq_id >= 1 && r.res_name != "ACE" && r.res_name != "NH2")
+        .map(|r| r.seq_id)
+        .collect();
+    if core_ids.is_empty() || term_window == 0 {
+        return (0.0, 0.0);
+    }
+    let w = term_window.min(core_ids.len());
+    let mut term_set: std::collections::HashSet<i32> = core_ids[..w].iter().copied().collect();
+    term_set.extend(core_ids[core_ids.len() - w..].iter().copied());
+
+    let unit_sphere = fibonacci_unit_sphere(n_sphere_pts);
+    let mut atoms = Vec::new();
+    let mut is_term = Vec::new();
+    let mut is_hydro_flags = Vec::new();
+
+    for res in &chain.residues {
+        if res.seq_id <= 0 || res.res_name == "ACE" || res.res_name == "NH2" {
+            continue;
+        }
+        let in_term = term_set.contains(&res.seq_id);
+        for atom in &res.atoms {
+            if atom.element.eq_ignore_ascii_case("H") || atom.atom_name.starts_with('H') {
+                continue;
+            }
+            let r_vdw = bondi_vdw_radius(&atom.element, &atom.atom_name);
+            let hydro = ff.is_hydrophobic_atom(&res.res_name, &atom.atom_name);
+            atoms.push(SasaAtom {
+                x: atom.pos.x,
+                y: atom.pos.y,
+                z: atom.pos.z,
+                r_ext: r_vdw + probe_radius,
+                is_sc_hydro: hydro,
+            });
+            is_term.push(in_term);
+            is_hydro_flags.push(hydro);
+        }
+    }
+
+    let four_pi = 4.0 * std::f64::consts::PI;
+    let inv_pts = 1.0 / (unit_sphere.len() as f64);
+    let mut neighbors = Vec::with_capacity(64);
+    let mut term_hydro = 0.0;
+    let mut term_polar = 0.0;
+
+    for (i, ai) in atoms.iter().enumerate() {
+        if !is_term[i] {
+            continue;
+        }
+        neighbors.clear();
+        for (j, aj) in atoms.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let sum_r = ai.r_ext + aj.r_ext;
+            let dx = ai.x - aj.x;
+            let dy = ai.y - aj.y;
+            let dz = ai.z - aj.z;
+            if dx * dx + dy * dy + dz * dz < sum_r * sum_r {
+                neighbors.push(j);
+            }
+        }
+        let mut exposed = 0usize;
+        for u in &unit_sphere {
+            let px = ai.x + ai.r_ext * u[0];
+            let py = ai.y + ai.r_ext * u[1];
+            let pz = ai.z + ai.r_ext * u[2];
+            let mut occluded = false;
+            for &j in &neighbors {
+                let aj = &atoms[j];
+                let dx = px - aj.x;
+                let dy = py - aj.y;
+                let dz = pz - aj.z;
+                if dx * dx + dy * dy + dz * dz < aj.r_ext * aj.r_ext {
+                    occluded = true;
+                    break;
+                }
+            }
+            if !occluded {
+                exposed += 1;
+            }
+        }
+        let area = four_pi * ai.r_ext * ai.r_ext * (exposed as f64) * inv_pts;
+        if is_hydro_flags[i] {
+            term_hydro += area;
+        } else {
+            term_polar += area;
+        }
+    }
+
+    (term_hydro, term_polar)
+}
+
 /// Errors produced during BUDEFF force-field loading or structure parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnergyError {

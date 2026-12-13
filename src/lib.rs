@@ -9,10 +9,12 @@
 
 pub mod abcdef;
 pub mod bundle;
+pub mod c4_ga;
 pub mod checkpoint;
 pub mod daspr_ffi;
 pub mod design;
 pub mod diversity;
+pub mod endcap;
 pub mod energy;
 pub mod evoef2;
 pub mod geometry;
@@ -33,6 +35,11 @@ pub use abcdef::{
     AbcdefWorkflowConfig, AbcdefWorkflowReport, design_abcdef_hexamers,
 };
 pub use bundle::{Bundle, build_bundle, bundle_target_sequences, supercoil_samples};
+pub use c4_ga::{
+    C4AromChem, C4AromContactMetrics, C4GaArchiveEntry, C4GaConfig, C4GaDeCheckpointRecord,
+    C4GaOligomerEval, C4GaReport, C4PatternFamily, C4RepeatTier, design_c4_ga,
+    measure_interchain_aromatic_contacts, recommended_endcaps_for_schedule,
+};
 pub use checkpoint::{CampaignManifest, CheckpointStore, ShardSpec, load_or_build_surrogate};
 pub use design::{
     DesignCandidate, DesignConfig, DesignConstraints, DesignError, DesignReport, FrameMode,
@@ -40,18 +47,23 @@ pub use design::{
     run_monomer_campaign,
 };
 pub use diversity::{DiversityConfig, select_diverse_top_n, sequence_identity};
+pub use endcap::{
+    EndCapConfig, EndCapHost, EndCapParametricRow, EndCapRelaxRow, EndCapRelaxSpec, EndCapReport,
+    EndCapVariantSpec, build_host_relax_specs, build_host_variants, count_backbone_hbonds,
+    default_endcap_hosts, run_endcap_screen, write_endcap_outputs,
+};
 pub use energy::{
     ActiveForceField, AtomFfParams, BudeForceField, BundleEnergyReport, ElectrostaticType,
     EnergyError, EnergyOptions, EnergyScore, EvoEf2Breakdown, ForceField, ForceFieldKind,
     PairInteraction, SasaReport, ScoredAtom, ScoredChain, ScoredResidue, ScoredStructure,
-    compute_buried_sasa, direct_residue_pair_energy, evaluate_bundle, interaction_energy,
-    internal_energy, pair_energy,
+    compute_buried_sasa, compute_terminal_sasa, direct_residue_pair_energy, evaluate_bundle,
+    interaction_energy, internal_energy, pair_energy,
 };
 pub use evoef2::{EvoEf2ForceField, EvoEf2Options, EvoEf2WeightSet};
 pub use geometry::{
-    AcetylCap, AmideCap, BuildError, Chain, CurveSample, ResidueAtoms, backbone_dihedrals,
-    bond_angle_deg, bond_length, build_beta_helix, build_helix_along_curve, dihedral_deg,
-    improper_chirality_deg, kabsch_rmsd,
+    AcetylCap, AmideCap, BuildError, Chain, CurveSample, ResidueAtoms, apply_terminal_dihedrals,
+    backbone_dihedrals, bond_angle_deg, bond_length, build_beta_helix, build_helix_along_curve,
+    dihedral_deg, improper_chirality_deg, kabsch_rmsd,
 };
 pub use hexamer::{
     HexCoarseEval, HexDeCheckpointRecord, HexMonomerCandidate, HexOligomerEval,
@@ -95,10 +107,12 @@ pub use sidechain::{
     reattach_caps_and_oxt, resolve_daspr_available, resolve_daspr_binary, resolve_scratch_dir,
 };
 pub use triad::{
-    StabilityWeights, TriadCenterClass, TriadDeCheckpointRecord, TriadFlankMode, TriadLayout,
-    TriadMonomerCandidate, TriadOligomerEval, TriadWorkflowConfig, TriadWorkflowReport, count_trp,
-    default_dimer_trimer_tetramer_targets, default_triad_states, default_trimer_tetramer_targets,
-    default_trp_unit_loads, design_repeat_triad_oligomers, is_dimer_trimer_tetramer_target,
-    is_trimer_tetramer_target, sequence_sc_heavy_atoms, synthesis_friendly_exclusions,
-    triad_class_key, triad_stability_score, triad_subclass_key, trp_unit_pattern,
+    StabilityScoreMode, StabilityWeights, TriadCenterClass, TriadDeCheckpointRecord, TriadFlankMode,
+    TriadLayout, TriadMonomerCandidate, TriadOligomerEval, TriadOrientationMetrics,
+    TriadWorkflowConfig, TriadWorkflowReport, count_trp, default_dimer_trimer_tetramer_targets,
+    default_triad_states, default_trimer_tetramer_targets, default_trp_unit_loads,
+    design_repeat_triad_oligomers, is_dimer_trimer_tetramer_target, is_trimer_tetramer_target,
+    measure_triad_orientation, sequence_sc_heavy_atoms, synthesis_friendly_exclusions,
+    triad_class_key, triad_extensive_stability_score, triad_score_for_mode, triad_stability_score,
+    triad_subclass_key, trp_unit_pattern, wrap_angle_180_deg,
 };

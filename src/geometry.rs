@@ -20,6 +20,8 @@ const ANGLE_CA_C_N_DEG: f64 = 117.3;
 const ANGLE_C_N_CA_DEG: f64 = 124.2;
 const ANGLE_CA_C_O_DEG: f64 = 120.8;
 const ANGLE_N_CA_CB_DEG: f64 = 110.3;
+const ANGLE_N_CA_C_DEG: f64 = 111.2;
+const ANGLE_O_C_N_DEG: f64 = 121.9;
 
 const EPS: f64 = 1e-12;
 
@@ -424,12 +426,17 @@ pub fn build_helix_along_curve(
         });
     }
 
-    Ok(Chain {
+    let chain = Chain {
         chain_id,
         n_cap,
         residues,
         c_cap,
-    })
+    };
+    if !params.n_term_dihedrals.is_empty() || !params.c_term_dihedrals.is_empty() {
+        apply_terminal_dihedrals(&chain, &params.n_term_dihedrals, &params.c_term_dihedrals)
+    } else {
+        Ok(chain)
+    }
 }
 
 /// Generates a Crick-style parametric beta-helix backbone for `sequence` and `params`.
@@ -498,6 +505,123 @@ pub fn dihedral_deg(
     let x = v.dot(&w);
     let y = b1.cross(&v).dot(&w);
     y.atan2(x).to_degrees()
+}
+
+fn nerf_place(
+    p0: Point3<f64>,
+    p1: Point3<f64>,
+    p2: Point3<f64>,
+    bond_len: f64,
+    angle_deg: f64,
+    dihedral_deg: f64,
+) -> Result<Point3<f64>, BuildError> {
+    let axis = p2 - p1;
+    let axis_norm = axis.norm();
+    if axis_norm < EPS {
+        return Err(BuildError::DegenerateGeometry("zero-length NeRF bond axis"));
+    }
+    let b1 = axis / axis_norm;
+    let b0 = p0 - p1;
+    let v_raw = b0 - b1 * b0.dot(&b1);
+    let v_norm = v_raw.norm();
+    if v_norm < EPS {
+        return Err(BuildError::DegenerateGeometry("collinear NeRF frame"));
+    }
+    let v = v_raw / v_norm;
+    let u = b1.cross(&v);
+    let alpha = (180.0 - angle_deg).to_radians();
+    let tau = dihedral_deg.to_radians();
+    let dir = b1 * alpha.cos() + (v * tau.cos() + u * tau.sin()) * alpha.sin();
+    Ok(p2 + dir * bond_len)
+}
+
+/// Applies non-helical `(phi, psi)` dihedrals (deg) to the first `n_dihedrals.len()` and last
+/// `c_dihedrals.len()` residues of `chain`, holding all interior core residues strictly rigid.
+pub fn apply_terminal_dihedrals(
+    chain: &Chain,
+    n_dihedrals: &[(f64, f64)],
+    c_dihedrals: &[(f64, f64)],
+) -> Result<Chain, BuildError> {
+    let n = chain.residues.len();
+    if n < 3 || n_dihedrals.len() + c_dihedrals.len() >= n {
+        return Err(BuildError::DegenerateGeometry(
+            "terminal dihedral relaxation must leave at least 1 rigid core residue",
+        ));
+    }
+    let mut out = chain.clone();
+
+    let k_n = n_dihedrals.len();
+    for i in (0..k_n).rev() {
+        let (phi_i, psi_i) = n_dihedrals[i];
+        let n_next = out.residues[i + 1].n;
+        let c_i = out.residues[i].c;
+        let ca_i = out.residues[i].ca;
+
+        let n_i = nerf_place(n_next, c_i, ca_i, BOND_N_CA, ANGLE_N_CA_C_DEG, psi_i)?;
+        let c_prev = nerf_place(c_i, ca_i, n_i, BOND_C_N, ANGLE_C_N_CA_DEG, phi_i)?;
+        out.residues[i].n = n_i;
+        out.residues[i].cb = if out.residues[i].res_name == "GLY" {
+            None
+        } else {
+            place_cb(n_i, ca_i, c_i, out.residues[i].chirality)?
+        };
+
+        if i > 0 {
+            let ca_prev = nerf_place(ca_i, n_i, c_prev, BOND_CA_C, ANGLE_CA_C_N_DEG, 180.0)?;
+            let o_prev = nerf_place(ca_i, n_i, c_prev, BOND_C_O, ANGLE_O_C_N_DEG, 0.0)?;
+            out.residues[i - 1].c = c_prev;
+            out.residues[i - 1].ca = ca_prev;
+            out.residues[i - 1].o = o_prev;
+        } else if let Some(ace) = out.n_cap.as_mut() {
+            ace.c = c_prev;
+            ace.ch3 = nerf_place(ca_i, n_i, c_prev, BOND_CH3_C, ANGLE_CA_C_N_DEG, 180.0)?;
+            ace.o = nerf_place(ca_i, n_i, c_prev, BOND_C_O, ANGLE_O_C_N_DEG, 0.0)?;
+        }
+    }
+
+    let k_c = c_dihedrals.len();
+    let start = n - k_c;
+    for (idx, &(phi_i, psi_i)) in c_dihedrals.iter().enumerate() {
+        let i = start + idx;
+        if idx > 0 {
+            let ca_i = nerf_place(
+                out.residues[i - 1].ca,
+                out.residues[i - 1].c,
+                out.residues[i].n,
+                BOND_N_CA,
+                ANGLE_C_N_CA_DEG,
+                180.0,
+            )?;
+            out.residues[i].ca = ca_i;
+        }
+        let prev_c = out.residues[i - 1].c;
+        let n_i = out.residues[i].n;
+        let ca_i = out.residues[i].ca;
+
+        let c_i = nerf_place(prev_c, n_i, ca_i, BOND_CA_C, ANGLE_N_CA_C_DEG, phi_i)?;
+        let n_next = nerf_place(n_i, ca_i, c_i, BOND_C_N, ANGLE_CA_C_N_DEG, psi_i)?;
+        let o_i = nerf_place(n_i, ca_i, c_i, BOND_C_O, ANGLE_CA_C_O_DEG, psi_i + 180.0)?;
+
+        out.residues[i].c = c_i;
+        out.residues[i].o = o_i;
+        out.residues[i].cb = if out.residues[i].res_name == "GLY" {
+            None
+        } else {
+            place_cb(n_i, ca_i, c_i, out.residues[i].chirality)?
+        };
+        if i + 1 < n {
+            out.residues[i + 1].n = n_next;
+        } else {
+            if let Some(nh2) = out.c_cap.as_mut() {
+                nh2.n = n_next;
+            }
+            if out.residues[i].oxt.is_some() {
+                out.residues[i].oxt = Some(c_i + (n_next - c_i).normalize() * BOND_C_OXT);
+            }
+        }
+    }
+
+    Ok(out)
 }
 
 /// Returns per-residue `(phi, psi, omega)` torsion angles in degrees.
@@ -692,5 +816,69 @@ mod tests {
         assert!((bond_length(last_u.c, oxt) - BOND_C_OXT).abs() < 1e-6);
         let planarity = dihedral_deg(last_u.ca, last_u.c, last_u.o, oxt);
         assert!(planarity.abs() > 179.9, "non-planar carboxylate: {planarity}");
+    }
+
+    #[test]
+    fn apply_terminal_dihedrals_exact_angles_and_zero_core_rmsd() {
+        let seq = Sequence::parse("Ac-AaAaAaAaAaAaAaAaAaAaAaAa-NH2").unwrap();
+        let chain = build_beta_helix(&seq, &HelixParams::beta_6_3(), 'A').unwrap();
+        let n_dihedrals = [(-63.0, 145.0), (85.0, -40.0)];
+        let c_dihedrals = [(62.0, -140.0), (-90.0, 35.0)];
+        let modified = apply_terminal_dihedrals(&chain, &n_dihedrals, &c_dihedrals).unwrap();
+
+        let core_orig: Vec<_> = chain.residues[2..22].iter().map(|r| r.ca).collect();
+        let core_mod: Vec<_> = modified.residues[2..22].iter().map(|r| r.ca).collect();
+        let core_rmsd = kabsch_rmsd(&core_mod, &core_orig).unwrap();
+        assert!(core_rmsd < 1e-10, "core moved: rmsd={core_rmsd}");
+        for r in 2..22 {
+            assert!((chain.residues[r].ca - modified.residues[r].ca).norm() < 1e-10);
+        }
+
+        let dh = backbone_dihedrals(&modified);
+        let wrap = |a: f64, b: f64| -> f64 {
+            let mut d = (a - b) % 360.0;
+            if d > 180.0 {
+                d -= 360.0;
+            } else if d < -180.0 {
+                d += 360.0;
+            }
+            d.abs()
+        };
+        assert!(wrap(dh[1].0.unwrap(), n_dihedrals[1].0) < 1e-4);
+        assert!(wrap(dh[1].1.unwrap(), n_dihedrals[1].1) < 1e-4);
+        assert!(wrap(dh[0].1.unwrap(), n_dihedrals[0].1) < 1e-4);
+        let ace = modified.n_cap.as_ref().unwrap();
+        let phi0 = dihedral_deg(
+            ace.c,
+            modified.residues[0].n,
+            modified.residues[0].ca,
+            modified.residues[0].c,
+        );
+        assert!(wrap(phi0, n_dihedrals[0].0) < 1e-4);
+
+        let n_len = modified.residues.len();
+        assert!(wrap(dh[n_len - 2].0.unwrap(), c_dihedrals[0].0) < 1e-4);
+        assert!(wrap(dh[n_len - 2].1.unwrap(), c_dihedrals[0].1) < 1e-4);
+        assert!(wrap(dh[n_len - 1].0.unwrap(), c_dihedrals[1].0) < 1e-4);
+        let nh2 = modified.c_cap.as_ref().unwrap();
+        let psi_last = dihedral_deg(
+            modified.residues[n_len - 1].n,
+            modified.residues[n_len - 1].ca,
+            modified.residues[n_len - 1].c,
+            nh2.n,
+        );
+        assert!(wrap(psi_last, c_dihedrals[1].1) < 1e-4);
+
+        for (i, res) in modified.residues.iter().enumerate() {
+            assert!((bond_length(res.n, res.ca) - BOND_N_CA).abs() < 1e-4);
+            assert!((bond_length(res.ca, res.c) - BOND_CA_C).abs() < 1e-4);
+            assert!((bond_length(res.c, res.o) - BOND_C_O).abs() < 1e-4);
+            if let Some(om) = dh[i].2 {
+                assert!(om.abs() > 179.9, "non-trans omega at {i}: {om}");
+            }
+        }
+        assert!((bond_length(ace.ch3, ace.c) - BOND_CH3_C).abs() < 1e-4);
+        assert!((bond_length(ace.c, modified.residues[0].n) - BOND_C_N).abs() < 1e-4);
+        assert!((bond_length(modified.residues[n_len - 1].c, nh2.n) - BOND_C_N).abs() < 1e-4);
     }
 }

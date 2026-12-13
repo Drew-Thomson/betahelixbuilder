@@ -70,9 +70,21 @@ pub struct CampaignManifest {
     /// Tryptophan loads in repeat units scanned for the `trp` center class.
     #[serde(default)]
     pub trp_unit_loads: Vec<usize>,
-    /// Weights of the size-normalised stability objective: interface, pack, selectivity.
+    /// Weights of the triad stability objective: `[interface, pack, selectivity]`.
     #[serde(default)]
     pub stability_weights: Vec<f64>,
+    /// Triad ranking score mode (`extensive` or `per_atom`).
+    #[serde(default)]
+    pub score_mode: String,
+    /// Weight on buried side-chain hydrophobic SASA (Å²/chain) in `extensive` mode.
+    #[serde(default)]
+    pub sasa_weight: Option<f64>,
+    /// Maximum allowed DE azimuthal deviation (deg) from `aligned_phi_deg`.
+    #[serde(default)]
+    pub max_phi_dev_deg: Option<f64>,
+    /// Minimum buried hydrophobic-to-total SASA ratio for core-in orientation gating.
+    #[serde(default)]
+    pub min_buried_hydro_ratio: Option<f64>,
     pub version: String,
     pub timestamp_unix: u64,
 }
@@ -104,6 +116,10 @@ impl CampaignManifest {
             center_classes: Vec::new(),
             trp_unit_loads: Vec::new(),
             stability_weights: Vec::new(),
+            score_mode: String::new(),
+            sasa_weight: None,
+            max_phi_dev_deg: None,
+            min_buried_hydro_ratio: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
             timestamp_unix: now,
         }
@@ -143,6 +159,29 @@ impl CampaignManifest {
     /// Stamps the manifest with the stability weights as `[interface, pack, selectivity]`.
     pub fn with_stability_weights(mut self, interface: f64, pack: f64, selectivity: f64) -> Self {
         self.stability_weights = vec![interface, pack, selectivity];
+        self
+    }
+
+    /// Stamps the manifest with the triad ranking score mode (`extensive` or `per_atom`).
+    pub fn with_score_mode(mut self, score_mode: impl Into<String>) -> Self {
+        self.score_mode = score_mode.into();
+        self
+    }
+
+    /// Stamps the manifest with the buried hydrophobic SASA weight (Å²/chain).
+    pub fn with_sasa_weight(mut self, sasa_weight: f64) -> Self {
+        self.sasa_weight = Some(sasa_weight);
+        self
+    }
+
+    /// Stamps the manifest with the triad rotational lock and hydrophobic-core ratio gate.
+    pub fn with_orientation_gates(
+        mut self,
+        max_phi_dev_deg: f64,
+        min_buried_hydro_ratio: f64,
+    ) -> Self {
+        self.max_phi_dev_deg = Some(max_phi_dev_deg);
+        self.min_buried_hydro_ratio = Some(min_buried_hydro_ratio);
         self
     }
 }

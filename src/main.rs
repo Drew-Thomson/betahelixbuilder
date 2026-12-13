@@ -9,26 +9,29 @@ use std::time::Instant;
 
 use betahelixbuilder::{
     AbcdefOligomerEval, AbcdefRoleMode, AbcdefWorkflowConfig, ActiveForceField, AnchorParity,
-    BundleEnergyReport, BundleSpec, CCap, CampaignManifest, CanonicalResidue, CheckpointStore,
-    Chirality, DasprBackend, DasprConfig, DesignCandidate, DesignConfig, DesignConstraints,
-    DiversityConfig, EdgePattern, EnergyOptions, EnergyScore, ForceField, ForceFieldKind,
-    FrameMode, Handedness, HelixParams, HelixPlacementParams, HexDeCheckpointRecord,
-    HexOligomerEval, HexOligomerTarget, HexamerWorkflowConfig, LumenMode,
-    MembraneDeCheckpointRecord, MembraneInterfaceGrammar, MembraneLumenGrammar,
-    MembraneOligomerEval, MembraneOligomerTarget, MembraneParams, MembraneWorkflowConfig,
-    MonomerNegativeDesignConfig, MonomerSpec, NCap, OligomerState, OligomerWorkflowConfig,
-    OptObjective, OptimizeSpec, Orientation, PairSurrogateModel, ParamValue, ProbeConfig, RankBy,
-    RepeatSchedule, ScoredStructure, SeamComposition, SeamPattern, SeamWidth, Sequence, ShardSpec,
-    StabilityWeights, Symmetry, TriadCenterClass, TriadDeCheckpointRecord, TriadOligomerEval,
-    TriadWorkflowConfig, TwistMode,
-    build_beta_helix, build_bundle, bundle_target_sequences, bundle_to_pdb_string,
-    default_dimer_trimer_tetramer_targets, default_trimer_tetramer_targets, design_abcdef_hexamers,
-    design_hexamers, design_membrane_oligomers, design_oligomers, design_repeat_triad_oligomers,
-    design_sequences, evaluate_bundle, interaction_energy, internal_energy, kabsch_rmsd,
-    load_or_build_surrogate, optimize_bundle, pack_bundle, pack_bundle_to_structure, pack_chain,
-    pack_chain_to_structure, probe_pair_interactions, resolve_daspr_available,
-    count_trp, default_trp_unit_loads, run_monomer_campaign, select_diverse_top_n, synthesis_friendly_exclusions,
-    to_pdb_string, triad_stability_score, triad_subclass_key,
+    BundleEnergyReport, BundleSpec, C4GaConfig, C4GaDeCheckpointRecord, C4GaOligomerEval,
+    C4PatternFamily, C4RepeatTier, CCap, CampaignManifest, CanonicalResidue, CheckpointStore,
+    Chirality,
+    DasprBackend, DasprConfig, DesignCandidate, DesignConfig, DesignConstraints, DiversityConfig,
+    EdgePattern, EndCapConfig, EnergyOptions, EnergyScore, ForceField, ForceFieldKind, FrameMode,
+    Handedness,
+    HelixParams, HelixPlacementParams, HexDeCheckpointRecord, HexOligomerEval, HexOligomerTarget,
+    HexamerWorkflowConfig, LumenMode, MembraneDeCheckpointRecord, MembraneInterfaceGrammar,
+    MembraneLumenGrammar, MembraneOligomerEval, MembraneOligomerTarget, MembraneParams,
+    MembraneWorkflowConfig, MonomerNegativeDesignConfig, MonomerSpec, NCap, OligomerState,
+    OligomerWorkflowConfig, OptObjective, OptimizeSpec, Orientation, PairSurrogateModel,
+    ParamValue, ProbeConfig, RankBy, RepeatSchedule, ScoredStructure, SeamComposition,
+    SeamPattern, SeamWidth, Sequence, ShardSpec, StabilityScoreMode, StabilityWeights, Symmetry,
+    TriadCenterClass, TriadDeCheckpointRecord, TriadOligomerEval, TriadWorkflowConfig, TwistMode,
+    build_beta_helix, build_bundle, bundle_target_sequences, bundle_to_pdb_string, count_trp,
+    default_dimer_trimer_tetramer_targets, default_trimer_tetramer_targets,
+    default_trp_unit_loads, design_abcdef_hexamers, design_c4_ga, design_hexamers,
+    design_membrane_oligomers, design_oligomers, design_repeat_triad_oligomers, design_sequences,
+    evaluate_bundle, interaction_energy, internal_energy, kabsch_rmsd, load_or_build_surrogate,
+    optimize_bundle, pack_bundle, pack_bundle_to_structure, pack_chain, pack_chain_to_structure,
+    probe_pair_interactions, recommended_endcaps_for_schedule, resolve_daspr_available,
+    run_endcap_screen, run_monomer_campaign, select_diverse_top_n, synthesis_friendly_exclusions,
+    to_pdb_string, triad_score_for_mode, triad_subclass_key, write_endcap_outputs,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
@@ -304,6 +307,9 @@ enum Command {
     MergeShards(MergeShardsArgs),
     /// Benchmark and compare BUDEFF vs EvoEF2/EvoEF1 on throughput, accuracy, and pair couplings.
     CompareFf(CompareFfArgs),
+    /// Explore monomeric Gly/Pro/dipeptide end-capping across beta-helix hosts (`EvoEF2` + `BUDEFF`).
+    #[command(name = "cap-screen")]
+    CapScreen(CapScreenArgs),
 }
 
 #[derive(Debug, Args, Default)]
@@ -1190,6 +1196,8 @@ enum CliCampaignGoal {
     WaterTrimerTetramer,
     /// Goal (ii-c): repetitive 3-residue triad water-soluble dimers/trimers/tetramers (C2, D1, C3, D2, C4).
     WaterDimerTrimerTetramer,
+    /// Goal (ii-d): MAP-Elites memetic GA targeting parallel C4 tetramers across repeat tiers and aromatic placements.
+    WaterC4Ga,
     /// Goal (iii): transmembrane single-pass oligomers (38-48 res, C4-C7).
     MembraneOligomer,
 }
@@ -1201,6 +1209,7 @@ impl CliCampaignGoal {
             Self::WaterOligomer => "water_oligomer",
             Self::WaterTrimerTetramer => "water_trimer_tetramer",
             Self::WaterDimerTrimerTetramer => "water_dimer_trimer_tetramer",
+            Self::WaterC4Ga => "water_c4_ga",
             Self::MembraneOligomer => "membrane_oligomer",
         }
     }
@@ -1223,6 +1232,24 @@ impl CliRepeatMode {
             Self::Repeat6x4 => "6x4",
             Self::Repeat6766 => "6766",
             Self::Both => "both",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+enum CliStabilityScoreMode {
+    /// Extensive per-chain objective rewarding raw interaction energy and buried hydrophobic SASA (Å²/chain).
+    #[default]
+    Extensive,
+    /// Size-normalised per-side-chain-heavy-atom packing-quality objective.
+    PerAtom,
+}
+
+impl From<CliStabilityScoreMode> for StabilityScoreMode {
+    fn from(m: CliStabilityScoreMode) -> Self {
+        match m {
+            CliStabilityScoreMode::Extensive => Self::Extensive,
+            CliStabilityScoreMode::PerAtom => Self::PerAtom,
         }
     }
 }
@@ -1456,7 +1483,7 @@ struct CampaignArgs {
     #[arg(long)]
     target_states: Option<String>,
 
-    /// Comma-separated triad center classes to scan (`aliphatic`, `aromatic`, `trp`).
+    /// Comma-separated triad center classes to scan (`aliphatic`, `aromatic`, `trp`, `periph_trp`, `periph_trp_dual`, `periph_aromatic`).
     #[arg(long)]
     center_classes: Option<String>,
 
@@ -1464,17 +1491,102 @@ struct CampaignArgs {
     #[arg(long)]
     trp_loads: Option<String>,
 
-    /// Weight on normalised inter-chain energy in the triad stability score.
+    /// Triad ranking score mode (`extensive` default vs `per-atom`).
+    #[arg(long, value_enum, default_value_t = CliStabilityScoreMode::Extensive)]
+    score_mode: CliStabilityScoreMode,
+
+    /// Weight on inter-chain energy in the triad stability score.
     #[arg(long, default_value_t = 0.5)]
     interface_weight: f64,
 
-    /// Weight on buried side-chain hydrophobic fraction in the triad stability score.
+    /// Weight on buried side-chain hydrophobic fraction in `per-atom` mode.
     #[arg(long, default_value_t = 1.0)]
     pack_weight: f64,
 
-    /// Weight on the normalised selectivity gap in the triad stability score.
+    /// Weight on buried side-chain hydrophobic SASA (Å²/chain) in `extensive` mode.
+    #[arg(long, default_value_t = 0.15)]
+    sasa_weight: f64,
+
+    /// Weight on the target-vs-competitor selectivity gap in the triad stability score.
     #[arg(long, default_value_t = 0.35)]
     selectivity_weight: f64,
+
+    /// Weight on coarse selectivity gap during Stage-3A triad DE promotion.
+    #[arg(long, default_value_t = 1.0)]
+    coarse_selectivity_weight: f64,
+
+    /// Stage-1 SA bonus per A/S/T outer triad residue (default 0.0).
+    #[arg(long, default_value_t = 0.0)]
+    small_outer_bonus: f64,
+
+    /// Maximum allowed DE azimuthal deviation (deg) from `aligned_phi_deg` (default 30.0).
+    #[arg(long, default_value_t = 30.0)]
+    max_phi_dev: f64,
+
+    /// Leave competitor states (`C2, D1, C5, C6, D3`) unlocked (`±45°`/`±180°`) instead of applying `--max-phi-dev`.
+    #[arg(long)]
+    unlock_competitor_phi: bool,
+
+    /// Minimum `buried_sc_hydro_sasa / buried_total_sasa` ratio required for a core-in topology (default 0.60).
+    #[arg(long, default_value_t = 0.60)]
+    min_buried_hydro_ratio: f64,
+
+    /// Optional minimum buried side-chain hydrophobic SASA (Å²/chain) gate (default 0.0).
+    #[arg(long, default_value_t = 0.0)]
+    min_hydro_sasa: f64,
+
+    /// GA population size for `--goal water-c4-ga` (default 80).
+    #[arg(long, default_value_t = 80)]
+    ga_pop: usize,
+
+    /// GA generations for `--goal water-c4-ga` (default 40).
+    #[arg(long, default_value_t = 40)]
+    ga_gens: usize,
+
+    /// Minimum total aromatic residues (`F/Y/W`) per chain in `--goal water-c4-ga` (default 1).
+    #[arg(long, default_value_t = 1)]
+    min_aromatics: usize,
+
+    /// Maximum total aromatic residues (`F/Y/W`) per chain in `--goal water-c4-ga` (default 4).
+    #[arg(long, default_value_t = 4)]
+    max_aromatics: usize,
+
+    /// Minimum `Trp + Tyr` residues per chain in `--goal water-c4-ga` (default 1).
+    #[arg(long, default_value_t = 1)]
+    min_trp_tyr: usize,
+
+    /// Minimum `Trp` residues per chain in `--goal water-c4-ga` (default 0).
+    #[arg(long, default_value_t = 0)]
+    min_trp: usize,
+
+    /// Comma-separated repeat tiers for `--goal water-c4-ga` (`strict_4x,period_2,free_axial`).
+    #[arg(long)]
+    ga_repeat_tiers: Option<String>,
+
+    /// Comma-separated allowed placement families for `--goal water-c4-ga`
+    /// (`periph_right,periph_left,dual_rim,center_only,core_and_rim`).
+    #[arg(long)]
+    ga_pattern_families: Option<String>,
+
+    /// GA fitness bonus (kcal/mol) per inter-chain aromatic–aromatic contact/chain in `--goal water-c4-ga` (default 0.0).
+    #[arg(long, default_value_t = 0.0)]
+    arom_contact_weight: f64,
+
+    /// Minimum required inter-chain aromatic–aromatic ring pairs (`<= 4.5 Å`, centroid `<= 6.5 Å`) in `C4` (default 0).
+    #[arg(long, default_value_t = 0)]
+    min_arom_contacts: usize,
+
+    /// Probability bias in `[0, 1]` toward `Ile` for aliphatic `center` positions in `--goal water-c4-ga` (default 0.0).
+    #[arg(long, default_value_t = 0.0)]
+    ga_ile_core_bias: f64,
+
+    /// Require `1..=2` `Trp` residues in `center_only` cores for `--goal water-c4-ga`.
+    #[arg(long)]
+    ga_center_require_trp: bool,
+
+    /// Append pre-relaxed Tier-2 end caps (`Ac-PG-...-Np-NH2` / `-nG-NH2`) for `--goal water-c4-ga`.
+    #[arg(long)]
+    ga_append_endcaps: bool,
 
     #[arg(long)]
     plot: bool,
@@ -1528,6 +1640,40 @@ struct CompareFfArgs {
     /// Parallel rayon worker threads.
     #[arg(long)]
     threads: Option<usize>,
+
+    #[command(flatten)]
+    daspr: DasprCliArgs,
+}
+
+#[derive(Debug, Args)]
+struct CapScreenArgs {
+    /// Output directory for `endcap_parametric.csv`, `endcap_relaxed.csv`, and relaxed PDBs.
+    #[arg(long, default_value = "endcap_screen")]
+    out_dir: PathBuf,
+
+    /// Skip Tier-2 non-helical terminal dihedral DE relaxation.
+    #[arg(long)]
+    no_relax: bool,
+
+    /// DE population size for Tier-2 terminal dihedral relaxation (default 20).
+    #[arg(long, default_value_t = 20)]
+    relax_pop: usize,
+
+    /// DE generations for Tier-2 terminal dihedral relaxation (default 20).
+    #[arg(long, default_value_t = 20)]
+    relax_gens: usize,
+
+    /// Deterministic PRNG seed (default 42).
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+
+    /// Parallel rayon worker threads.
+    #[arg(long)]
+    threads: Option<usize>,
+
+    /// Render `endcap_summary.png` via `scripts/plot_endcap_summary.py`.
+    #[arg(long)]
+    plot: bool,
 
     #[command(flatten)]
     daspr: DasprCliArgs,
@@ -2722,8 +2868,22 @@ struct ExportedCandidate {
     trp_count: usize,
     /// Fraction of side-chain hydrophobic SASA buried on assembly (`0..=1`), size-normalised.
     buried_sc_hydro_fraction: f64,
-    /// Side-chain heavy atoms per chain, the divisor behind `score_primary` for triad goals.
+    /// Side-chain heavy atoms per chain, the divisor behind `score_primary` in `per_atom` mode.
     sc_heavy_atoms: f64,
+    /// Per-chain association energy `dE_assoc` (kcal/mol) for the selected best target state.
+    de_assoc_per_chain: f64,
+    /// Per-chain inter-chain interaction energy `E_inter` (kcal/mol) for the selected best target state.
+    e_inter_per_chain: f64,
+    /// Absolute azimuthal deviation (deg) from `aligned_phi_deg`.
+    abs_phi_dev_deg: f64,
+    /// Ratio `buried_sc_hydro_sasa / buried_total_sasa` (`0..=1`).
+    buried_hydro_to_total_ratio: f64,
+    /// Mean inward projection (Å) of `center` side-chain centroids (`> 0` = core-facing).
+    center_inward_proj_a: f64,
+    /// Inter-chain aromatic–aromatic ring-pair count (`<= 4.5 Å`, centroid `<= 6.5 Å`).
+    interchain_arom_pairs: usize,
+    /// Minimum inter-chain aromatic ring heavy-atom distance (Å; `999.0` if absent).
+    min_interchain_arom_dist_a: f64,
     passed_gates: bool,
     iface_key: String,
     pdb_text: String,
@@ -2742,56 +2902,77 @@ fn export_top_candidates(
     out_dir: &Path,
     target_n: usize,
     max_seq_identity: f64,
-    mut pool: Vec<ExportedCandidate>,
+    pool: Vec<ExportedCandidate>,
 ) -> Result<Vec<ExportedCandidate>, Box<dyn std::error::Error>> {
     fs::create_dir_all(out_dir)?;
     let pdb_dir = out_dir.join("pdbs");
     fs::create_dir_all(&pdb_dir)?;
 
-    pool.sort_by(|a, b| {
-        b.passed_gates
-            .cmp(&a.passed_gates)
-            .then_with(|| a.score_primary.total_cmp(&b.score_primary))
-            .then_with(|| b.selectivity_gap.total_cmp(&a.selectivity_gap))
-            .then_with(|| a.sequence_with_caps.cmp(&b.sequence_with_caps))
-    });
+    let sort_candidates = |items: &mut Vec<ExportedCandidate>| {
+        items.sort_by(|a, b| {
+            b.passed_gates
+                .cmp(&a.passed_gates)
+                .then_with(|| a.score_primary.total_cmp(&b.score_primary))
+                .then_with(|| b.selectivity_gap.total_cmp(&a.selectivity_gap))
+                .then_with(|| a.sequence_with_caps.cmp(&b.sequence_with_caps))
+        });
+    };
+
+    let (mut passing_pool, mut failing_pool): (Vec<_>, Vec<_>) =
+        pool.into_iter().partition(|c| c.passed_gates);
+    sort_candidates(&mut passing_pool);
+    sort_candidates(&mut failing_pool);
 
     let div_cfg = DiversityConfig {
         max_seq_identity,
         require_distinct_interface: true,
         min_per_stratum: 1,
     };
-    let diverse = select_diverse_top_n(
-        pool.clone(),
-        target_n,
-        &div_cfg,
-        |c| c.sequence_with_caps.as_str(),
-        |c| c.iface_key.clone(),
-        |c| c.subclass.clone(),
-    );
-    let mut selected = diverse;
-    if selected.len() < target_n {
-        let relax_cfg = DiversityConfig {
-            max_seq_identity,
-            require_distinct_interface: false,
-            min_per_stratum: 0,
-        };
-        let extra = select_diverse_top_n(
-            pool,
-            target_n,
-            &relax_cfg,
-            |c| c.sequence_with_caps.as_str(),
-            |c| c.iface_key.clone(),
-            |c| c.subclass.clone(),
-        );
-        for c in extra {
+    let relax_cfg = DiversityConfig {
+        max_seq_identity,
+        require_distinct_interface: false,
+        min_per_stratum: 0,
+    };
+
+    let mut selected: Vec<ExportedCandidate> = Vec::with_capacity(target_n);
+    for bucket in [&passing_pool, &failing_pool] {
+        if selected.len() >= target_n || bucket.is_empty() {
+            continue;
+        }
+        let rem = target_n - selected.len();
+        for cfg in [&div_cfg, &relax_cfg] {
             if selected.len() >= target_n {
                 break;
             }
-            if !selected
-                .iter()
-                .any(|s| s.sequence_with_caps == c.sequence_with_caps)
-            {
+            let picked = select_diverse_top_n(
+                bucket.clone(),
+                rem,
+                cfg,
+                |c| c.sequence_with_caps.as_str(),
+                |c| c.iface_key.clone(),
+                |c| c.subclass.clone(),
+            );
+            for c in picked {
+                if selected.len() >= target_n {
+                    break;
+                }
+                if selected
+                    .iter()
+                    .any(|s| s.sequence_with_caps == c.sequence_with_caps)
+                {
+                    continue;
+                }
+                if cfg.require_distinct_interface
+                    && selected.iter().any(|s| s.iface_key == c.iface_key)
+                {
+                    continue;
+                }
+                if selected
+                    .iter()
+                    .any(|s| betahelixbuilder::sequence_identity(&s.sequence_core, &c.sequence_core) > max_seq_identity + 1e-12)
+                {
+                    continue;
+                }
                 selected.push(c);
             }
         }
@@ -2800,14 +2981,14 @@ fn export_top_candidates(
     let csv_path = out_dir.join(format!("top{target_n}_candidates.csv"));
     let fasta_path = out_dir.join(format!("top{target_n}_order.fasta"));
     let mut csv_buf = String::from(
-        "rank,goal,subclass,sequence_with_caps,sequence_core,best_state,num_chains,stability_score,handedness_gap,selectivity_gap,dg_insert,pore_diameter_a,hydro_sasa_per_chain,buried_sc_hydro_fraction,sc_heavy_atoms,trp_count,passed_gates,runner_up_state,state_selectivity_gap\n",
+        "rank,goal,subclass,sequence_with_caps,sequence_core,best_state,num_chains,stability_score,handedness_gap,selectivity_gap,dg_insert,pore_diameter_a,hydro_sasa_per_chain,buried_sc_hydro_fraction,sc_heavy_atoms,trp_count,passed_gates,runner_up_state,state_selectivity_gap,de_assoc_per_chain,e_inter_per_chain,abs_phi_dev_deg,buried_hydro_to_total_ratio,center_inward_proj_a,interchain_arom_pairs,min_interchain_arom_dist_a\n",
     );
     let mut fasta_buf = String::new();
 
     for (idx, c) in selected.iter().enumerate() {
         let rank = idx + 1;
         csv_buf.push_str(&format!(
-            "{},{},{},{},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.2},{:.4},{:.0},{},{},{},{:.4}\n",
+            "{},{},{},{},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.2},{:.4},{:.0},{},{},{},{:.4},{:.4},{:.4},{:.2},{:.4},{:.3},{},{:.2}\n",
             rank,
             c.goal,
             c.subclass,
@@ -2827,6 +3008,13 @@ fn export_top_candidates(
             c.passed_gates,
             c.runner_up_state,
             c.state_selectivity_gap,
+            c.de_assoc_per_chain,
+            c.e_inter_per_chain,
+            c.abs_phi_dev_deg,
+            c.buried_hydro_to_total_ratio,
+            c.center_inward_proj_a,
+            c.interchain_arom_pairs,
+            c.min_interchain_arom_dist_a,
         ));
         fasta_buf.push_str(&format!(
             ">cand_{rank:03}|{goal}|{sub}|{st}|sel={sel:+.2}|score={sc:.3}|w={w}\n{core}\n",
@@ -2960,6 +3148,13 @@ fn aggregate_water_de_records(
             trp_count,
             buried_sc_hydro_fraction: 0.0,
             sc_heavy_atoms,
+            de_assoc_per_chain: best_tgt_score,
+            e_inter_per_chain: 0.0,
+            abs_phi_dev_deg: 0.0,
+            buried_hydro_to_total_ratio: 0.0,
+            center_inward_proj_a: 0.0,
+            interchain_arom_pairs: 0,
+            min_interchain_arom_dist_a: 999.0,
             passed_gates: sel > 0.0,
             iface_key: iface,
             pdb_text: best_tgt_pdb,
@@ -3033,6 +3228,13 @@ fn aggregate_membrane_de_records(
             trp_count,
             buried_sc_hydro_fraction: 0.0,
             sc_heavy_atoms,
+            de_assoc_per_chain: tgt.de_assoc_per_chain,
+            e_inter_per_chain: 0.0,
+            abs_phi_dev_deg: 0.0,
+            buried_hydro_to_total_ratio: 0.0,
+            center_inward_proj_a: 0.0,
+            interchain_arom_pairs: 0,
+            min_interchain_arom_dist_a: 999.0,
             passed_gates: passed,
             iface_key: iface,
             pdb_text: tgt.best_pdb.clone(),
@@ -3052,7 +3254,11 @@ fn sequence_sc_heavy_atoms_of_core(core: &str) -> f64 {
 fn aggregate_triad_de_records(
     evals: Vec<TriadOligomerEval>,
     goal_slug: &str,
+    score_mode: StabilityScoreMode,
     weights: &StabilityWeights,
+    max_phi_dev_deg: f64,
+    min_buried_hydro_ratio: f64,
+    min_hydro_sasa: f64,
 ) -> Vec<ExportedCandidate> {
     let mut dedup: HashMap<(String, String), TriadOligomerEval> = HashMap::new();
     for ev in evals {
@@ -3096,12 +3302,25 @@ fn aggregate_triad_de_records(
             ),
             _ => ("none".to_string(), 0.0),
         };
-        let passed =
-            sel > 0.0 && tgt.de_assoc_per_chain < 0.0 && tgt.min_interchain_ca_dist <= 10.0;
+        let hydro_ratio = if tgt.buried_total_sasa_per_chain > 1e-9 {
+            (tgt.buried_sc_hydro_sasa_per_chain / tgt.buried_total_sasa_per_chain).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let orientation_ok = tgt.abs_phi_dev_deg <= max_phi_dev_deg + 1.0
+            && hydro_ratio >= min_buried_hydro_ratio
+            && tgt.buried_sc_hydro_sasa_per_chain >= min_hydro_sasa
+            && (tgt.center_inward_proj_a == 0.0 || tgt.center_inward_proj_a > 0.0);
+        let passed = sel > 0.0
+            && tgt.de_assoc_per_chain < 0.0
+            && tgt.min_interchain_ca_dist <= 10.0
+            && orientation_ok;
         let sc_heavy = sequence_sc_heavy_atoms_of_core(&core);
-        let score_primary = triad_stability_score(
+        let score_primary = triad_score_for_mode(
+            score_mode,
             tgt.de_assoc_per_chain,
             tgt.e_inter_per_chain,
+            tgt.buried_sc_hydro_sasa_per_chain,
             tgt.buried_sc_hydro_fraction,
             sel,
             sc_heavy,
@@ -3130,8 +3349,120 @@ fn aggregate_triad_de_records(
             trp_count: tgt.trp_count,
             buried_sc_hydro_fraction: tgt.buried_sc_hydro_fraction,
             sc_heavy_atoms: sc_heavy,
+            de_assoc_per_chain: tgt.de_assoc_per_chain,
+            e_inter_per_chain: tgt.e_inter_per_chain,
+            abs_phi_dev_deg: tgt.abs_phi_dev_deg,
+            buried_hydro_to_total_ratio: hydro_ratio,
+            center_inward_proj_a: tgt.center_inward_proj_a,
+            interchain_arom_pairs: 0,
+            min_interchain_arom_dist_a: 999.0,
             passed_gates: passed,
             iface_key: format!("{}:{}", tgt.schedule.label(), tgt.triad_motif),
+            pdb_text: tgt.best_pdb.clone(),
+        });
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn aggregate_c4_ga_de_records(
+    evals: Vec<C4GaOligomerEval>,
+    goal_slug: &str,
+    score_mode: StabilityScoreMode,
+    weights: &StabilityWeights,
+    max_phi_dev_deg: f64,
+    min_buried_hydro_ratio: f64,
+    min_hydro_sasa: f64,
+    min_arom_contacts: usize,
+) -> Vec<ExportedCandidate> {
+    let mut dedup: HashMap<(String, String), C4GaOligomerEval> = HashMap::new();
+    for ev in evals {
+        dedup.insert((ev.sequence_with_caps.clone(), ev.state_label.clone()), ev);
+    }
+    let mut by_seq: HashMap<String, Vec<C4GaOligomerEval>> = HashMap::new();
+    for ((seq, _), ev) in dedup {
+        by_seq.entry(seq).or_default().push(ev);
+    }
+
+    let mut out = Vec::with_capacity(by_seq.len());
+    for (seq, list) in by_seq {
+        let core = strip_caps(&seq);
+        let Some(tgt) = list.iter().find(|ev| ev.is_target_state) else {
+            continue;
+        };
+        let runner_up = list
+            .iter()
+            .filter(|ev| ev.state_label != tgt.state_label)
+            .min_by(|a, b| a.de_assoc_per_chain.total_cmp(&b.de_assoc_per_chain));
+        let (runner_up_state, state_selectivity_gap) = match runner_up {
+            Some(ru) if ru.de_assoc_per_chain.is_finite() => (
+                ru.state_label.clone(),
+                ru.de_assoc_per_chain - tgt.de_assoc_per_chain,
+            ),
+            _ => ("none".to_string(), 0.0),
+        };
+        let sel = state_selectivity_gap;
+        let hydro_ratio = if tgt.buried_total_sasa_per_chain > 1e-9 {
+            (tgt.buried_sc_hydro_sasa_per_chain / tgt.buried_total_sasa_per_chain).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let orientation_ok = tgt.abs_phi_dev_deg <= max_phi_dev_deg + 1.0
+            && hydro_ratio >= min_buried_hydro_ratio
+            && tgt.buried_sc_hydro_sasa_per_chain >= min_hydro_sasa
+            && (tgt.center_inward_proj_a == 0.0 || tgt.center_inward_proj_a > 0.0);
+        let arom_ok = min_arom_contacts == 0
+            || (tgt.interchain_arom_pairs >= min_arom_contacts
+                && tgt.min_interchain_arom_dist_a >= 2.6);
+        let passed = sel > 0.0
+            && tgt.de_assoc_per_chain < 0.0
+            && tgt.min_interchain_ca_dist <= 10.0
+            && arom_ok
+            && orientation_ok;
+        let sc_heavy = sequence_sc_heavy_atoms_of_core(&core);
+        let score_primary = triad_score_for_mode(
+            score_mode,
+            tgt.de_assoc_per_chain,
+            tgt.e_inter_per_chain,
+            tgt.buried_sc_hydro_sasa_per_chain,
+            tgt.buried_sc_hydro_fraction,
+            sel,
+            sc_heavy,
+            weights,
+        );
+        out.push(ExportedCandidate {
+            goal: goal_slug.to_string(),
+            subclass: format!(
+                "{}:{}:{}:{}",
+                tgt.schedule.label(),
+                tgt.repeat_tier.label(),
+                tgt.pattern_family.label(),
+                tgt.arom_chem.label(),
+            ),
+            sequence_with_caps: seq,
+            sequence_core: core,
+            best_state: tgt.state_label.clone(),
+            num_chains: tgt.num_chains,
+            score_primary,
+            hand_gap: tgt.e_3d_hand_gap,
+            selectivity_gap: sel,
+            runner_up_state,
+            state_selectivity_gap,
+            dg_insert: 0.0,
+            pore_diameter_a: 0.0,
+            hydro_sasa_per_chain: tgt.buried_sc_hydro_sasa_per_chain,
+            trp_count: tgt.trp_count,
+            buried_sc_hydro_fraction: tgt.buried_sc_hydro_fraction,
+            sc_heavy_atoms: sc_heavy,
+            de_assoc_per_chain: tgt.de_assoc_per_chain,
+            e_inter_per_chain: tgt.e_inter_per_chain,
+            abs_phi_dev_deg: tgt.abs_phi_dev_deg,
+            buried_hydro_to_total_ratio: hydro_ratio,
+            center_inward_proj_a: tgt.center_inward_proj_a,
+            interchain_arom_pairs: tgt.interchain_arom_pairs,
+            min_interchain_arom_dist_a: tgt.min_interchain_arom_dist_a,
+            passed_gates: passed,
+            iface_key: format!("{}:{}", tgt.schedule.label(), tgt.motif),
             pdb_text: tgt.best_pdb.clone(),
         });
     }
@@ -3168,6 +3499,13 @@ fn monomer_cands_to_exported(cands: Vec<DesignCandidate>) -> Vec<ExportedCandida
                 trp_count,
                 buried_sc_hydro_fraction: 0.0,
                 sc_heavy_atoms,
+                de_assoc_per_chain: 0.0,
+                e_inter_per_chain: 0.0,
+                abs_phi_dev_deg: 0.0,
+                buried_hydro_to_total_ratio: 0.0,
+                center_inward_proj_a: 0.0,
+                interchain_arom_pairs: 0,
+                min_interchain_arom_dist_a: 999.0,
                 passed_gates: c.passed_monomer_gate,
                 iface_key: c.frame_a,
                 pdb_text: c.target_pdb,
@@ -3192,11 +3530,12 @@ fn resolve_campaign_exclusions(args: &CampaignArgs) -> Result<Vec<CanonicalResid
     Ok(out)
 }
 
-/// Weights for the size-normalised triad stability objective, from CLI flags.
+/// Weights for the triad stability objective, from CLI flags.
 fn resolve_stability_weights(args: &CampaignArgs) -> StabilityWeights {
     StabilityWeights {
         interface: args.interface_weight,
         pack: args.pack_weight,
+        sasa: args.sasa_weight,
         selectivity: args.selectivity_weight,
     }
 }
@@ -3214,9 +3553,12 @@ fn resolve_center_classes(
             "aliphatic" => TriadCenterClass::Aliphatic,
             "aromatic" => TriadCenterClass::Aromatic,
             "trp" | "w" | "tryptophan" => TriadCenterClass::Trp,
+            "periph_trp" | "periph-trp" => TriadCenterClass::PeriphTrp,
+            "periph_trp_dual" | "periph-trp-dual" => TriadCenterClass::PeriphTrpDual,
+            "periph_aromatic" | "periph-aromatic" => TriadCenterClass::PeriphAromatic,
             other => {
                 return Err(format!(
-                    "unknown center class '{other}' (expected aliphatic, aromatic, or trp)"
+                    "unknown center class '{other}' (expected aliphatic, aromatic, trp, periph_trp, periph_trp_dual, or periph_aromatic)"
                 )
                 .into());
             }
@@ -3255,6 +3597,44 @@ fn resolve_trp_loads(args: &CampaignArgs) -> Result<Vec<usize>, Box<dyn std::err
     Ok(out)
 }
 
+fn resolve_ga_repeat_tiers(
+    args: &CampaignArgs,
+) -> Result<Vec<C4RepeatTier>, Box<dyn std::error::Error>> {
+    let Some(raw) = &args.ga_repeat_tiers else {
+        return Ok(C4GaConfig::default().repeat_tiers);
+    };
+    let mut out = Vec::new();
+    for tok in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let tier = C4RepeatTier::parse(tok)?;
+        if !out.contains(&tier) {
+            out.push(tier);
+        }
+    }
+    if out.is_empty() {
+        return Err("--ga-repeat-tiers must name at least one tier".into());
+    }
+    Ok(out)
+}
+
+fn resolve_ga_pattern_families(
+    args: &CampaignArgs,
+) -> Result<Vec<C4PatternFamily>, Box<dyn std::error::Error>> {
+    let Some(raw) = &args.ga_pattern_families else {
+        return Ok(C4GaConfig::default().allowed_pattern_families);
+    };
+    let mut out = Vec::new();
+    for tok in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let fam = C4PatternFamily::parse(tok)?;
+        if !out.contains(&fam) {
+            out.push(fam);
+        }
+    }
+    if out.is_empty() {
+        return Err("--ga-pattern-families must name at least one placement family".into());
+    }
+    Ok(out)
+}
+
 fn resolve_triad_target_states(
     args: &CampaignArgs,
 ) -> Result<Vec<OligomerState>, Box<dyn std::error::Error>> {
@@ -3279,22 +3659,25 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
     let triad_target_states = resolve_triad_target_states(&args)?;
     let center_classes = resolve_center_classes(&args)?;
     let trp_loads = resolve_trp_loads(&args)?;
+    let ga_repeat_tiers = resolve_ga_repeat_tiers(&args)?;
+    let ga_pattern_families = resolve_ga_pattern_families(&args)?;
+    let score_mode: StabilityScoreMode = args.score_mode.into();
     let stability_weights = resolve_stability_weights(&args);
 
     let effective_repeat_mode = args.repeat_mode.unwrap_or(match args.goal {
-        CliCampaignGoal::WaterTrimerTetramer | CliCampaignGoal::WaterDimerTrimerTetramer => {
-            CliRepeatMode::Both
-        }
+        CliCampaignGoal::WaterTrimerTetramer
+        | CliCampaignGoal::WaterDimerTrimerTetramer
+        | CliCampaignGoal::WaterC4Ga => CliRepeatMode::Both,
         _ => CliRepeatMode::Free,
     });
     let default_len = match args.goal {
         CliCampaignGoal::Monomer | CliCampaignGoal::WaterOligomer => 30,
-        CliCampaignGoal::WaterTrimerTetramer | CliCampaignGoal::WaterDimerTrimerTetramer => {
-            match effective_repeat_mode {
-                CliRepeatMode::Repeat6766 => 25,
-                _ => 24,
-            }
-        }
+        CliCampaignGoal::WaterTrimerTetramer
+        | CliCampaignGoal::WaterDimerTrimerTetramer
+        | CliCampaignGoal::WaterC4Ga => match effective_repeat_mode {
+            CliRepeatMode::Repeat6766 => 25,
+            _ => 24,
+        },
         CliCampaignGoal::MembraneOligomer => 42,
     };
     let length = args.length.unwrap_or(default_len);
@@ -3313,8 +3696,11 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
         args.goal,
         CliCampaignGoal::WaterTrimerTetramer | CliCampaignGoal::WaterDimerTrimerTetramer
     );
+    let is_c4_ga_goal = matches!(args.goal, CliCampaignGoal::WaterC4Ga);
     let target_state_labels: Vec<String> = if is_triad_goal {
         triad_target_states.iter().map(|s| s.label.clone()).collect()
+    } else if is_c4_ga_goal {
+        vec!["C4".to_string()]
     } else {
         Vec::new()
     };
@@ -3323,10 +3709,18 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
             center_classes.iter().map(|c| c.label().to_string()).collect(),
             trp_loads.clone(),
         )
+    } else if is_c4_ga_goal {
+        (
+            ga_repeat_tiers
+                .iter()
+                .map(|t| t.label().to_string())
+                .collect(),
+            Vec::new(),
+        )
     } else {
         (Vec::new(), Vec::new())
     };
-    let manifest = CampaignManifest::new(
+    let mut manifest = CampaignManifest::new(
         args.goal.slug(),
         args.seed,
         length,
@@ -3343,6 +3737,12 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
         stability_weights.pack,
         stability_weights.selectivity,
     );
+    if is_triad_goal || is_c4_ga_goal {
+        manifest = manifest
+            .with_score_mode(score_mode.label())
+            .with_sasa_weight(stability_weights.sasa)
+            .with_orientation_gates(args.max_phi_dev, args.min_buried_hydro_ratio);
+    }
     store.write_manifest(&manifest)?;
     fs::create_dir_all(&args.out_dir)?;
     fs::write(
@@ -3492,9 +3892,17 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
                     target_states: triad_target_states.clone(),
                     center_classes: center_classes.clone(),
                     trp_unit_loads: trp_loads.clone(),
+                    score_mode,
                     interface_weight: stability_weights.interface,
                     pack_weight: stability_weights.pack,
+                    sasa_weight: stability_weights.sasa,
                     selectivity_weight: stability_weights.selectivity,
+                    coarse_selectivity_weight: args.coarse_selectivity_weight,
+                    small_outer_bonus: args.small_outer_bonus,
+                    max_phi_dev_deg: args.max_phi_dev,
+                    lock_competitor_phi: !args.unlock_competitor_phi,
+                    min_buried_hydro_ratio: args.min_buried_hydro_ratio,
+                    min_buried_hydro_sasa: args.min_hydro_sasa,
                     sa_restarts_per_class: args.sa_restarts.unwrap_or(td.sa_restarts_per_class),
                     sa_steps: args.sa_steps.unwrap_or(td.sa_steps),
                     coarse_pool_size: args.coarse_pool.unwrap_or(td.coarse_pool_size),
@@ -3528,7 +3936,106 @@ fn run_campaign(args: CampaignArgs) -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 all_evals.extend(rep.de_evaluations);
             }
-            aggregate_triad_de_records(all_evals, args.goal.slug(), &stability_weights)
+            aggregate_triad_de_records(
+                all_evals,
+                args.goal.slug(),
+                score_mode,
+                &stability_weights,
+                args.max_phi_dev,
+                args.min_buried_hydro_ratio,
+                args.min_hydro_sasa,
+            )
+        }
+        CliCampaignGoal::WaterC4Ga => {
+            let schedules: Vec<RepeatSchedule> = match effective_repeat_mode {
+                CliRepeatMode::Free => {
+                    return Err("water-c4-ga requires --repeat-mode 6x4, 6766, or both".into());
+                }
+                CliRepeatMode::Repeat6x4 => vec![RepeatSchedule::Repeat6x4],
+                CliRepeatMode::Repeat6766 => vec![RepeatSchedule::Repeat6766],
+                CliRepeatMode::Both => {
+                    vec![RepeatSchedule::Repeat6x4, RepeatSchedule::Repeat6766]
+                }
+            };
+            let mut all_evals = Vec::new();
+            let gd = C4GaConfig::default();
+            for (s_idx, schedule) in schedules.into_iter().enumerate() {
+                let mut sched_params = target_params.clone();
+                let (n_cap_prefix, c_cap_suffix) = if args.ga_append_endcaps {
+                    let (pre, suf, n_dh, c_dh) = recommended_endcaps_for_schedule(schedule);
+                    sched_params.n_term_dihedrals = n_dh;
+                    sched_params.c_term_dihedrals = c_dh;
+                    (pre, suf)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let ga_cfg = C4GaConfig {
+                    schedule,
+                    n_cap_prefix,
+                    c_cap_suffix,
+                    target_params: sched_params,
+                    excluded_residues: excluded_residues.clone(),
+                    repeat_tiers: ga_repeat_tiers.clone(),
+                    allowed_pattern_families: ga_pattern_families.clone(),
+                    arom_contact_weight: args.arom_contact_weight,
+                    min_interchain_arom_pairs: args.min_arom_contacts,
+                    ile_core_bias: args.ga_ile_core_bias,
+                    center_require_trp: args.ga_center_require_trp,
+                    min_aromatics: args.min_aromatics,
+                    max_aromatics: args.max_aromatics,
+                    min_trp_tyr: args.min_trp_tyr,
+                    min_trp: args.min_trp,
+                    max_phi_dev_deg: args.max_phi_dev,
+                    lock_competitor_phi: !args.unlock_competitor_phi,
+                    min_buried_hydro_ratio: args.min_buried_hydro_ratio,
+                    min_buried_hydro_sasa: args.min_hydro_sasa,
+                    score_mode,
+                    interface_weight: stability_weights.interface,
+                    pack_weight: stability_weights.pack,
+                    sasa_weight: stability_weights.sasa,
+                    selectivity_weight: stability_weights.selectivity,
+                    ga_pop_size: args.ga_pop,
+                    ga_generations: args.ga_gens,
+                    top_de: args.top_de.unwrap_or(gd.top_de),
+                    de_pop_size: args.de_pop.unwrap_or(gd.de_pop_size),
+                    de_generations: args.de_gens.unwrap_or(gd.de_generations),
+                    early_stop_patience: args.early_stop_patience.or(gd.early_stop_patience),
+                    max_seq_identity: args.max_seq_identity,
+                    checkpoint_dir: Some(ckpt_dir.clone()),
+                    resume: args.resume,
+                    shard: shard_spec,
+                    seed: args.seed ^ ((s_idx as u64) * 0x9e37_79b9),
+                    threads: args.threads,
+                    ..C4GaConfig::default()
+                };
+                let rep = design_c4_ga(
+                    &ga_cfg,
+                    Some(&surrogate),
+                    &ff,
+                    &energy_opts,
+                    &daspr_cfg,
+                )?;
+                let tag = schedule.label();
+                fs::write(
+                    args.out_dir.join(format!("water_c4_ga_{tag}_archive.csv")),
+                    rep.archive_csv(),
+                )?;
+                fs::write(
+                    args.out_dir.join(format!("water_c4_ga_{tag}_screen.csv")),
+                    rep.screen_csv(),
+                )?;
+                all_evals.extend(rep.de_evaluations);
+            }
+            aggregate_c4_ga_de_records(
+                all_evals,
+                args.goal.slug(),
+                score_mode,
+                &stability_weights,
+                args.max_phi_dev,
+                args.min_buried_hydro_ratio,
+                args.min_hydro_sasa,
+                args.min_arom_contacts,
+            )
         }
         CliCampaignGoal::MembraneOligomer => {
             let mem_cfg = MembraneWorkflowConfig {
@@ -3617,7 +4124,36 @@ fn run_merge_shards(args: MergeShardsArgs) -> Result<(), Box<dyn std::error::Err
                 .collect();
             // merge-shards re-ranks persisted evaluations; it has no weight flags of its own, so
             // it uses the same defaults the campaign run would have used.
-            aggregate_triad_de_records(evals, args.goal.slug(), &StabilityWeights::default())
+            aggregate_triad_de_records(
+                evals,
+                args.goal.slug(),
+                StabilityScoreMode::default(),
+                &StabilityWeights::default(),
+                30.0,
+                0.60,
+                0.0,
+            )
+        }
+        CliCampaignGoal::WaterC4Ga => {
+            let recs: Vec<C4GaDeCheckpointRecord> =
+                store.read_jsonl_prefix("stage3b_c4_ga")?;
+            let evals: Vec<C4GaOligomerEval> = recs
+                .into_iter()
+                .map(|mut r| {
+                    r.eval.best_pdb = r.best_pdb;
+                    r.eval
+                })
+                .collect();
+            aggregate_c4_ga_de_records(
+                evals,
+                args.goal.slug(),
+                StabilityScoreMode::default(),
+                &StabilityWeights::default(),
+                30.0,
+                0.60,
+                0.0,
+                0,
+            )
         }
         CliCampaignGoal::MembraneOligomer => {
             let recs: Vec<MembraneDeCheckpointRecord> =
@@ -4126,6 +4662,42 @@ fn run_compare_ff(args: CompareFfArgs) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+fn run_cap_screen(args: CapScreenArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let daspr_cfg = args.daspr.into_daspr_config();
+    let cfg = EndCapConfig {
+        run_relaxation: !args.no_relax,
+        relax_de_pop: args.relax_pop,
+        relax_de_gens: args.relax_gens,
+        seed: args.seed,
+        threads: args.threads,
+        ..EndCapConfig::default()
+    };
+    let report = run_endcap_screen(&cfg, &daspr_cfg)?;
+    write_endcap_outputs(&args.out_dir, &report)?;
+    println!(
+        "End-cap screen complete: {} parametric variants, {} relaxed caps -> {}",
+        report.parametric_rows.len(),
+        report.relax_rows.len(),
+        args.out_dir.display()
+    );
+    if args.plot {
+        let script = find_repo_script("plot_endcap_summary.py").ok_or(
+            "could not locate scripts/plot_endcap_summary.py relative to cwd or CARGO_MANIFEST_DIR",
+        )?;
+        let status = ProcessCommand::new("python3")
+            .arg(&script)
+            .arg(args.out_dir.join("endcap_parametric.csv"))
+            .arg(args.out_dir.join("endcap_relaxed.csv"))
+            .arg("--output")
+            .arg(args.out_dir.join("endcap_summary.png"))
+            .status()?;
+        if !status.success() {
+            return Err(format!("endcap plotting script exited with {status}").into());
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
     let res = match cli.command {
@@ -4141,6 +4713,7 @@ fn main() {
         Command::Campaign(args) => run_campaign(*args),
         Command::MergeShards(args) => run_merge_shards(args),
         Command::CompareFf(args) => run_compare_ff(args),
+        Command::CapScreen(args) => run_cap_screen(args),
     };
     if let Err(err) = res {
         eprintln!("error: {err}");
